@@ -19,5 +19,11 @@ int32_t handle_shell_cmd(const char* cmd);
 void    add_history(const char* cmd);
 void    free_history(void);
 void    prompt(void);
+int32_t find_exec(char* cmd, char* fname, char* full_cmd);
+void    exec_segment(char* cmd);
+
+int     ai_shell_enabled(int fd_in, const char* oneshot);
+int     ai_shell_should_handle(char* cmd);
+int     ai_shell_try_handle(char* cmd, int fd_in, const char* oneshot);
 
 #endif

@@ -48,7 +48,7 @@ static int write_all_retry(int fd, const void* buf, size_t len) {
     return 0;
 }
 
-static int32_t find_exec(char* cmd, char* fname, char* full_cmd) {
+int32_t find_exec(char* cmd, char* fname, char* full_cmd) {
     fname[0] = 0;
     fsinfo_t info;
     //get the cmd file name(without arguments).
@@ -329,7 +329,7 @@ static int run_cmd(char* cmd) {
  * waits (or lets the child detach). Mirrors the previous top-level body
  * of main() so each segment behaves like a standalone command line. */
 static void wait_child_detached(int32_t pid); /* fwd: defined below */
-static void exec_segment(char* cmd) {
+void exec_segment(char* cmd) {
     while(*cmd == ' ' || *cmd == '\t')
         cmd++;
     if(cmd[0] == 0)
@@ -517,6 +517,13 @@ int main(int argc, char* argv[]) {
             continue;
 
         if(cmd[0] == '#')
+            continue;
+
+        /* Local interactive AI bridge hook: before history and ';' splitting.
+         * Handled lines (confirmed execution, cancel, guard rejection, plain
+         * AI answer) skip the original command path entirely; unhandled lines
+         * (or '!' force-shell) fall through to the original logic. */
+        if(ai_shell_try_handle(cmd, fd_in, oneshot))
             continue;
 
         add_history(cmdstr->cstr);
