@@ -44,6 +44,7 @@ KUDA 让 CUDA driver API 代码在 EwokOS 上**源码级原样**编译运行：�
 | raspi5 VideoCore VII KUDA BSP | [`hardwares/raspi5/system/libs/kuda/src/backend.c`](../../hardwares/raspi5/system/libs/kuda/src/backend.c)、[`image.c`](../../hardwares/raspi5/system/libs/kuda/src/image.c) |
 | `ops.v3d` 镜像格式 | [`hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h`](../../hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h) |
 | raspi5 板级测试 / graph 测试 | [`hardwares/raspi5/system/libs/kuda/test/vec_add.c`](../../hardwares/raspi5/system/libs/kuda/test/vec_add.c)、[`test/graph.c`](../../hardwares/raspi5/system/libs/kuda/test/graph.c) |
+| Strix Halo gfx1151 KUDA BSP（g2dd 通道） | [`hardwares/amd/strix.halo/system/libs/kuda/src/backend_g2d.c`](../../hardwares/amd/strix.halo/system/libs/kuda/src/backend_g2d.c)、[`bsp_cl.c`](../../hardwares/amd/strix.halo/system/libs/bsp/src/bsp_cl.c) |
 | raspi5 上板流程与实测结果 | [`raspi5-kuda-step-by-step.zh.md`](../benchmark/raspi5-kuda-step-by-step.zh.md) |
 | 板级测试流程与实测结果 | [`q8b-kuda-test-flow.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-test-flow.md)、[`q8b-kuda-gemv-optimization.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-gemv-optimization.md)、[`q8b-rebuild-llm-report-20261201.md`](../../hardwares/qcom/8gen3/docs/q8b-rebuild-llm-report-20261201.md) |
 
@@ -105,7 +106,7 @@ JavaScript）仍走 on-device JIT。
    二进制镜像解析、设备模型、硬件提交、算子集
    今天: qcom/8gen3 (Adreno 690)、nvidia/orin.nano (GA10B)、
          spacemit/k3 (A100 RVV)、raspi5 (VideoCore VII V3D 7.1)、
-         zhihe/a210 (TORQ RVV)
+         zhihe/a210 (TORQ RVV)、amd/strix.halo (Radeon 8060S gfx1151)
 ```
 
 核心只通过 `struct kuda_backend` 虚表与后端对话——覆盖 probe、设备查询、
@@ -238,8 +239,14 @@ step 的诸发射构建进同一个 IB，且上一次提交还在执行时就开
 `silu_mul`、`rope_*`（Rotary Position Embedding，旋转位置编码的各变体）、
 `argmax_f32`、`attention_decode_gqa(_sc)`（Grouped-Query Attention，分组
 查询注意力），以及面向 llama.cpp K-quant 权重的量化 GEMV kernel
-`q4k_gemv(3)` / `q6k_gemv(3)` / `q4k_row` / `q6k_row`。在 Radxa Dragon
-Q8B（Adreno 690）上的实测（来自上文链接的板级报告）：
+`q4k_gemv(3)` / `q6k_gemv(3)` / `q4k_row` / `q6k_row`。新模型家族又补了四个
+shader：`ssm_conv_silu`（因果卷积 + SiLU 门控）、`gdn_step`（gated
+delta-net 单步）、`rope_neox_part`（部分 GPT-NeoX 旋转编码）与
+`sigmoid_mul`（输出门控）；加上它们后镜像共 42 个 kernel（`ops.q8b`
+210440 B，md5 `ac54ebe3…`），Q8B 上 `LLM_ONLY=qwen4exp llm --selftest
+/lib/kuda/ops.q8b` 以 `selftest: 478 passed, 0 failed` 跑完该段
+（`LLM_SPEC_K=2`）。在 Radxa Dragon Q8B（Adreno 690）上的实测（来自
+上文链接的板级报告）：
 
 | 负载 | 结果 |
 |---|---|
@@ -305,8 +312,18 @@ spill 尺寸），以及纯 compute 的 QPU 程序 blob。镜像由 **kudacc 自
 （`kudacc --target raspi5`，见 [31.2](31-kudacc.zh.md)）：同一份
 `ops/*.cu` 源码，经共享 `pglcompiler` 前端与本机的 `v3dcompiler`
 （NIR → V3D 7.1 QPU）。超出 V3D CL 子集的 kernel（共享内存、warp shuffle、
->4 个指针、>256 线程）在编译期带明确提示被略去——出货镜像含 39 个 kernel
-（37 核基础集，加上两个 q6k pad 布局整字加载孪生核 `q6k_gemvw`/`q6k_roww`）。
+>4 个指针、>256 线程）在编译期带明确提示被略去——当前 ops 源码略去 19 核，
+出货镜像含 55 个 kernel（含两个 q6k pad 布局整字加载孪生核
+`q6k_gemvw`/`q6k_roww`，以及下文无共享内存的 `argmax_f32_parts`）。
+
+**无共享内存的设备端 argmax。** 经典 `argmax_f32` 的归约依赖共享内存，
+在 V3D 上被略去；`#ifdef KUDACC_V3D` 孪生核 `argmax_f32_parts`
+（`__launch_bounds__(256)`，无共享内存）让 1024 个线程跨步扫描 logits，
+各自经局部 union bitcast（kudacc 无 `__float_as_int` 内建）写出一对
+`(值比特, 索引)`；llm 引擎在 `argmax_f32` 缺失时别名到该核，并在 host 以相同
+的 NaN/平局规则归约这 1024 对。加载到 argmax 核后贪心解码留在设备端
+（`gpu_greedy`），MTP 投机起草随之开启；仅有 host 贪心解码的平台，其 llm
+selftest 会跳过 MTP 起草与 MTP 检查点检查，而不是报失败。
 
 **发射：同步，带 grid 折叠。** 与 Adreno 的延迟 ring 不同，V3D CSD 引擎
 是同步提交/等待引擎——每次 `g2d_cl_dispatch` 都跑到底，且本机的 `bsp_cl`
@@ -334,7 +351,10 @@ graph 回调已填充：回放走同一条 `v3d_launch` dispatch
 ——含 q6k pad 整字加载孪生核的 15 个差分用例（结尾
 `RASPI5 V3D KUDA vec_add PASS`），`/bin/kuda_graph` 打印
 `RASPI5_V3D_GRAPH_OK`，`projects/llm` 已在同一镜像上跑 GGUF 推理：
-`llm --selftest` 在 14 个模型家族上 **0 FAIL / 504 PASS**。引擎在上传时把
+14 家族基线为 **0 FAIL / 504 PASS**；加入无共享内存的 `argmax_f32_parts` 孪生核后
+（55 核镜像，218844 B，md5 `8c409ba4…`），贪心解码留在设备端、MTP 投机起草开启——
+2026-12-26 复测子集 **432/0**（`qwen35`）与 **700/0**（`llama,gemma4,qwen3`，子串
+同时选中 qwen35），起草/验证与 MTP 检查点步骤全绿。引擎在上传时把
 Q6_K 权重重排为 212 字节 4 对齐块布局（`LLM_Q6PAD=0` 可回退），q6k 整字
 加载核因此流式达 **1.06 GB/s，对逐字节的 0.43**——小合成模型解码在重排后
 约 15.5 tok/s，多核 CSD 发射窗口（`csdsgid`，默认开启）后约 **18.6 tok/s**，
@@ -343,6 +363,48 @@ kudacc 字索引修复 + attention 在线 softmax 后现约 **23.4 tok/s**
 构建/SD/上板流程与完整测量日志（q4k 整字加载 + affine 因子分解的 A/B、
 q6k 212 字节 pad 重排、`csdsgid`，以及编译器修复 + 在线 softmax）见
 [raspi5 KUDA 分步指南](../benchmark/raspi5-kuda-step-by-step.zh.md)。
+
+### Strix Halo gfx1151 路径：KUDA 搭乘 GUI 守护进程的 CL 通道
+
+AMD Strix Halo BSP
+（[`backend_g2d.c`](../../hardwares/amd/strix.halo/system/libs/kuda/src/backend_g2d.c)）
+新增 Radeon 8060S（RDNA 3.5，gfx1151）——也是第一个**不独占 GPU** 的
+KUDA 后端。板子带 GUI 启动，`g2dd` 已持有 MES compute 队列；MES 每次
+启动只接受一次队列建立，第二个独占所有者不可能存在。因此该后端不重新
+初始化硬件，而是搭乘守护进程已有的 CL 通道（构建时
+`make KUDA_BACKEND=backend_g2d` 选择；默认 `backend` 仍是 native
+`llm`/kudacc 栈使用的独占直连路径）：
+
+- **新 verb，同一条通道。** `G2D_DEV_CNTL_CL_DISPATCH_KARG`
+  （[`g2dclient.h`](../../system/gui/libs/g2dclient/include/g2dclient/g2dclient.h)）
+  把原始 kernel 参数块送给 `g2dd`，其处理函数
+  （[`bsp_cl_dispatch_karg`](../../hardwares/amd/strix.halo/system/libs/bsp/src/bsp_cl.c)）
+  把指针基址映射进 GPU 的 GART，并在共享 CP ring 上发射——与 GUI 的
+  2D/3D 工作同一条 ring。
+- **客户端 VA，物理地址发射。** `kuMemAlloc` 返回由内核 **`sys_dma`
+  池**（`dma_alloc`）支撑的客户端 VA：≥1MB 的分配独占一段物理连续
+  run，小分配共享 32MB 的 dma bump 池，最后一个切片释放时整池归还
+  内核。这块内存在 GUI 的 shm 窗口之外，容量即 `kernel.conf
+  contig_phy_range` 跨度（经 `sys_get_sys_info` 运行时查询，可上调至
+  接近板载 RAM）—— 足以承载设备常驻的多 GB 模型。torch 子集把原始
+  dptr 直接填进 kernel 指针参数，因此后端的发射路径先经自身的分配表
+  把每个指针解析到物理基址后再发送；daemon 映射的是*物理*基址。漏掉
+  这步转换会让 shader 读到垃圾并卡死队列。
+- **算子镜像。** `ops.gfx1151` 由 kudacc 的 AMDGPU 目标从共享
+  `ops_all.cu` 编译（[31](31-kudacc.zh.md)）；BSP 解析与 native `llm`
+  路径相同的记录格式。
+- **共存契约。** 计算派发与 GUI 渲染共享一条队列、一把提交锁；fence
+  等待停靠在定时器上（短自旋后 1ms 休眠），空闲 daemon 约 0% CPU。
+  MES 状态每次启动只建立一次，更换 daemon 二进制必须 reboot，不能热重启。
+
+**上板验证。** Strix Halo 真机、GUI 存活：torch `matmul` 结果精确
+（ones(256)² = 256；arange(4)² 与纯 Python 参考一致），SGLang 子集
+39 用例套件在真实 GPU 上 0.94s 通过（设备名
+`AMD Radeon 8060S (gfx1151, Strix Halo)`），期间 `g2dd` 空闲 0% CPU、
+窗口系统持续渲染（[34](34-sglang.zh.md)）。vLLM/SGLang 子集还把真实的
+~800MB Llama-3.2-1B GGUF 完整设备常驻在这块 `sys_dma` 内存里 —— 权重、
+KV cache 与 rope 表全程不进进程堆（python3 堆 43MB）—— 并从板上经
+HTTP 对外服务（[30](30-vllm.zh.md)、[34](34-sglang.zh.md)）。
 
 ## 28.7 动手试试
 
@@ -383,7 +445,7 @@ make -C hardwares/raspi5/system/libs/kuda ARCH=aarch64 HW=raspi5 test
 # 板上（g2dd 已运行，V3D 7.1）：
 kuda_vec_add /lib/kuda/ops.v3d            # 正确性 + 性能 harness
 kuda_graph                                # 打印 RASPI5_V3D_GRAPH_OK
-llm --selftest /lib/kuda/ops.v3d          # 14 家族 GPU vs double 门禁
+llm --selftest /lib/kuda/ops.v3d          # GPU vs double 门禁（含 qwen35/qwen4exp）
 ```
 
 该层的第一个框架级消费者是 PyTorch 兼容推理子集（`projects/PyTorch`）：
@@ -399,13 +461,16 @@ llm --selftest /lib/kuda/ops.v3d          # 14 家族 GPU vs double 门禁
 （`projects/kuda/libs/kuda/ops/*.cu`）直接编译成各平台 GPU 二进制，
 **既不需要 NVIDIA 工具链，也不需要手写的 `kernel_spec[]` 表**。
 **状态：GA10B 已板级验证，raspi5 已板级验证，Adreno 690 已板级签核，
-RV64+RVV 已经 QEMU 与 K3 板级验证**——编译出的算子集在
+RV64+RVV 已经 QEMU 与 K3 板级验证，AMD gfx1151 已板级验证**——编译出的算子集在
 Orin Nano 上对照 nvcc 参考档逐位一致（opseq），Llama 解码约 19 tok/s；
 raspi5 上 V3D 镜像通过板上正确性套件并驱动量化 LLM 解码（28.6）；
 Adreno 690 一侧设备数值等价已板级签核（68 核镜像贪心 id 逐位一致、
 pp/tg 追平并反超基线，真模型速度待测）；RV 路径
 （`kudacc-rv`）通过 VLEN=1024/256 的 QEMU 验证加 K3 A100 核上的
-`k3_rvk_check`，GGUF LLM 推理已跑在编译产物上；
+`k3_rvk_check`，GGUF LLM 推理已跑在编译产物上；AMD 后端
+（`kudacc-amdgpu`，`--target strix.halo|gfx1151`）把预处理后的 CUDA TU
+经 LLVM AMDGPU 设备编译编成独立 `ops.gfx1151` 镜像，已在 Radeon 8060S
+上板级验证，覆盖 native `llm` 路径与 g2dd 通道框架栈（28.6）；
 当前验证状态详见 [31 kudacc](31-kudacc.zh.md)。
 
 ```
@@ -416,11 +481,12 @@ pp/tg 追平并反超基线，真模型速度待测）；RV 路径
     ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx  → Adreno 镜像
     ── kudacc-v3d pglcompiler FE + v3dcompiler    → V3D 7.1 QPU → v3d 镜像
     ── kudacc-rv  RV64/RVV C99 codegen + 交叉 cc + ld.lld → .rvk PIC 镜像
+    ── kudacc-amdgpu  LLVM AMDGPU 设备编译（HIP 模式）+ llvm-mc → gfx1151 镜像
     ── kfatbin 打包 {sm_87 条目, adreno 条目, v3d 条目, rvk 条目}
 libkuda：按后端 arch 探测/选择 kfatbin → 既有 module_load_image 路径
 ```
 
-**一个前端、四个后端、一个容器。** 驱动器
+**一个前端、五个后端、一个容器。** 驱动器
 （[`src/driver.c`](../../projects/kudacc/src/driver.c)）照搬 nvcc 的 phase
 设计：用 freestanding 桩头文件预处理、用 `kfe` 解析 CUDA、产出 GLSL
 ES 3.10 加一份二进制元数据旁车（[`src/kmeta.h`](../../projects/kudacc/src/kmeta.h)），
@@ -431,7 +497,9 @@ ES 3.10 加一份二进制元数据旁车（[`src/kmeta.h`](../../projects/kudac
 共享的 `pglcompiler` 前端编译，把标量 uniform（`p<ordinal>`）反射到 dword
 偏移、重映射 SSBO binding，再打包产物。RV 后端（`kudacc-rv`）跳过
 GLSL 阶段，改发射 freestanding 的 RV64/RVV C99（见 [31.2](31-kudacc.zh.md)）。
-默认输出是含各目标条目的
+AMD 后端（`kudacc-amdgpu`）同样绕过 GLSL 腰部：把预处理后的 CUDA TU
+经 LLVM AMDGPU 设备编译编成独立 `ops.gfx1151` 镜像，不在默认 `all`
+打包内（28.6）。默认输出是含各目标条目的
 `.kfatbin`；`libkuda` 在加载时按当前后端 arch 选择匹配的那一个，于是
 一份镜像能在 Orin Nano、8gen3、raspi5 与 SpacemiT K3 上跑。
 

@@ -883,6 +883,7 @@ static void do_unlink(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, v
     }
 
     int res = 0;
+    errno = 0;
     if(dev != NULL && dev->unlink != NULL)
         res = dev->unlink(dev, &info, fname, p);
     else if(!FS_IS_TYPE(info.type, FS_TYPE_FILE) &&
@@ -892,7 +893,16 @@ static void do_unlink(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, v
     }
     else
         res = vfs_del_node(info.node);
-    PF->addi(out, res);
+    if(res == 0) {
+        PF->addi(out, 0);
+        return;
+    }
+    /* dev_unlink() reads a second int (errno) whenever the first is non-zero:
+     * omitting it left the caller with whatever stale errno it had. */
+    int err = errno;
+    if(err <= 0)
+        err = (res > 0) ? res : EIO;
+    PF->addi(out, -1)->addi(out, err);
 }
 
 static void do_set(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, void* p) {
@@ -1441,6 +1451,11 @@ int dev_cntl_by_pid(int pid, int cmd, proto_t* in, proto_t* out) {
     return res;
 }
 
+/* xserverd and other shared callers query mount-driver state through
+ * dev_cmd_by_pid(); an unbounded ipc_call() parked them forever behind a
+ * driver that stopped answering. Keep the wait bounded. */
+#define DEV_CMD_BUDGET_US 8000000U
+
 char* dev_cmd_by_pid(int pid, const char* cmd) {
     proto_t in_arg;
     PF->init(&in_arg)->adds(&in_arg, cmd);
@@ -1448,7 +1463,7 @@ char* dev_cmd_by_pid(int pid, const char* cmd) {
     int res = -1;
     proto_t out;
     PF->init(&out);
-    res = ipc_call(pid, FS_CMD_CMD, &in_arg, &out);
+    res = ipc_call_bounded(pid, FS_CMD_CMD, &in_arg, &out, DEV_CMD_BUDGET_US);
     PF->clear(&in_arg);
     if(res != 0) {
         PF->clear(&out);
