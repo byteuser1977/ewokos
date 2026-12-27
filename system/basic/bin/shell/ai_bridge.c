@@ -394,6 +394,22 @@ static int guard_exec_segment(char* seg, char* reason, size_t rsz) {
     return 0;
 }
 
+/* Match shell.c do_stage_cmd quoting rules (only `"` toggles quoting): reject any
+ * unquoted redirection operator until a strict target whitelist exists. */
+static int has_unquoted_redirection_bridge(const char* s) {
+    bool in_q = false;
+    while(*s != 0) {
+        char c = *s++;
+        if(c == '"') {
+            in_q = !in_q;
+        }
+        else if(!in_q && (c == '>' || c == '<')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Per-command guard aligned with ai-core tools/guards.rs and the exact C shell
  * execution pipeline (exec_segment -> run_cmd/do_pipe_cmd -> do_stage_cmd ->
  * do_cmd/proc_exec -> cmain read_cmain_arg). Returns 0 when allowed, -1 when
@@ -420,6 +436,10 @@ static int guard_proposal(const char* cmd, char* reason, size_t rsz) {
     }
     if(strstr(cmd, "&&") != NULL) {
         snprintf(reason, rsz, "Command contains &&; the EwokOS shell does not support &&, use ; to separate commands instead");
+        return -1;
+    }
+    if(has_unquoted_redirection_bridge(cmd)) {
+        snprintf(reason, rsz, "Command contains shell redirection (> or <); AI proposals must not redirect input/output until a strict target whitelist is implemented");
         return -1;
     }
 

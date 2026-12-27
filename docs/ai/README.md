@@ -259,13 +259,16 @@ ai ask [--mode shell] [--session ID] [--provider P] [prompt]
 ai chat [--session ID] [--provider P]
 ai session list
 ai session show <ID>
+ai model [show]
+ai model set [--url URL] [--model MODEL] [--api-key KEY]
 ai config
 ```
 
 - `--provider P`：`deepseek`、`openai` 或 `mock`；
 - `--session ID`：仅允许 `[A-Za-z0-9_-]`，长度 1–64；
 - 无 `[prompt]` 时 `ask` 从 stdin 读到 EOF（上限 1 MiB）；
-- 退出码：成功 `0`；参数/配置/密钥/会话/JSON/IO/护栏错误 `2`；网络/TLS/超时/API/HTTP 错误 `3`。
+- 退出码：成功 `0`；参数/配置/密钥/会话/JSON/IO/护栏错误 `2`；网络/TLS/超时/API/HTTP 错误 `3`；
+- 启动就绪检查：执行 `ai ask` / `ai chat` 前若未配置默认模型或模型不可运行（非 mock 时缺少有效 HTTPS `base_url`、模型名或可读 API key），交互式终端会启动模型配置向导（依次输入 Base URL、Model、API Key，回车使用默认值，保存到 `$HOME/.ai/ai.json` 与 `$HOME/.ai/key`）；非交互管道环境直接返回退出码 2 并提示使用 `ai model set`，不会阻塞读取 stdin。
 
 常用示例：
 
@@ -280,6 +283,12 @@ echo "show current directory" | ai ask --provider mock --mode shell --session de
 ai chat --provider mock --session demo
 ai session list
 ai session show demo
+
+# 配置模型地址、模型名与 API key（保存到 $HOME/.ai/ai.json 与 $HOME/.ai/key，0600）
+ai model set --url https://api.deepseek.com/v1 --model deepseek-chat --api-key sk-...
+
+# 查看当前模型配置（不显示 key 明文）
+ai model
 
 # 查看公开配置（不含 key 明文）
 ai config
@@ -348,9 +357,9 @@ EwokOS 交互 shell：
 
 ## 7. 安全说明与已知限制
 
-1. **熵源门禁**：EwokOS `getentropy` 为非密码学 PRNG，未解决前禁止真机使用真实 API key；仅允许 mock/QEMU/宿主环境。
-2. **`base_url` HTTPS 校验**：当前配置入口尚未强制校验 `base_url` 为 `https://`，请勿将配置改为明文 HTTP 端点（后续审计项 AUD-H2 修复）。
-3. **护栏与路径加固**：C 侧护栏、符号链接/临时文件加固、Linux 脚本二次护栏、自定义 `session_dir` 拒绝读取、审计 `logd` 摘要等已纳入审计报告待办，详见项目审计与下一阶段开发计划。
+1. **熵源门禁**：EwokOS `getentropy` 为非密码学 PRNG，未解决前禁止真机使用真实 API key；仅允许 mock/QEMU/宿主环境。内核 CSPRNG/硬件熵源、本地 API key 加密与防泄露方案已登记为 roadmap 暂缓项，后续解决。
+2. **`base_url` HTTPS 校验**：配置加载与请求入口均强制要求 `base_url` 使用 `https://`，拒绝空串、空白/控制字符及明文 HTTP/FTP 等 scheme（AUD-H2 已修复）。
+3. **护栏与路径加固**：AI 命令提议默认拒绝未引用重定向（`>`、`<`）；`$HOME/.ai`、`api_key_file` 与自定义 `session_dir` 自动加入 `deny_read_paths`；Linux `ai.sh` 与 C 桥接/ Rust 护栏同步执行二次校验；符号链接/临时文件加固与审计 `logd` 摘要等剩余项仍按审计报告后续批次处理。
 4. **默认配置安全**：镜像与仓库配置不预置 API key；`write_file`/`edit_file` 默认禁用；只读工具限制在 `allowed_roots` 且受输出上限约束（`read_file` ≤64 KiB、`grep`/`glob` 深度 ≤8、文件数 ≤500、总输出 ≤256 KiB）。
 5. **QEMU 限制**：`raspi3b` 无 WiFi 模型，不能在 QEMU 中验证真实网络与真实 API；真机需本地启用 wland/netd 并完成校时。
 
@@ -400,5 +409,6 @@ cargo build --release --locked --target-dir /tmp/ai-target -p ai-linux
 - [projects/ai/README_CN.md](../../projects/ai/README_CN.md)：项目详细中文说明（模块、接口、函数、测试与限制）
 - [projects/ai/README.md](../../projects/ai/README.md)：项目英文说明
 - [AI支持EwokOS后续开发代码规范.md](./AI支持EwokOS后续开发代码规范.md)：后续开发编码、命名、注释、安全与测试规范
+- [ROADMAP.md](./ROADMAP.md)：暂缓安全事项路线图（本地 API key 加密/防泄露、内核熵源、真机验收）
 - [docs/wiki/14-raspi-image.zh.md](../wiki/14-raspi-image.zh.md)：树莓派镜像制作与烧录详细步骤
 - 工作区内部文档（未随仓库分发）：`.trae/documents/AI支持EwokOS内核执行计划.md`、`AI支持EwokOS代码审计报告.md`、`AI支持EwokOS下一阶段开发计划.md`
