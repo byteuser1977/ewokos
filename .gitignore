@@ -5,6 +5,8 @@
 .DS_*
 kernel*.img
 root*.img
+*sdcard*.img
+*.img.sha256
 kernel*.elf
 porting.qemu/efi/BOOTAA64.EFI
 porting.qemu/efi/kernel.bin

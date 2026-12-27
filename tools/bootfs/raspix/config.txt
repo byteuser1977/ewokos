@@ -1,10 +1,16 @@
 [all]
 arm_64bit=1
+kernel=kernel8.img
 enable_uart=1
 uart_2ndstage=0
-force_turbo=1
 disable_overscan=1
-#avoid_warnings=2  
+hdmi_force_hotplug=1
+max_framebuffers=1
+
+[pi4]
+hdmi_group=1
+hdmi_mode=16
+disable_fw_kms_setup=1
 
 [pi5]
 disable_fw_kms_setup=1
@@ -12,9 +18,6 @@ max_framebuffers=2
 dtparam=pciex1
 gpu_freq=1150
 over_voltage_delta=25000
-
-[pi4]
-max_framebuffers=2
 
 [pi3]
 core_freq=250
