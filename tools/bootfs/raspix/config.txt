@@ -6,6 +6,8 @@ uart_2ndstage=0
 disable_overscan=1
 hdmi_force_hotplug=1
 max_framebuffers=1
+# EwokOS boot UI: xwin (default) or console (terminal only)
+# ewokos_ui=console
 
 [pi4]
 hdmi_group=1

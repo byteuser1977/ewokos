@@ -18,6 +18,27 @@
 #include "cap_policy.h"
 #include <bsp/bsp_init.h>
 
+/* Optional per-machine hook: read a boot UI selection from platform boot
+ * configuration (raspix: config.txt on the FAT boot partition via
+ * "ewokos_ui=console|xwin"). Weak default: no override, keep /etc/init.rd. */
+__attribute__((weak)) int bsp_init_boot_ui(char* val, int val_size) {
+    (void)val;
+    (void)val_size;
+    return -1;
+}
+
+static bool _boot_ui_console = false;
+
+static void select_boot_ui(void) {
+    char ui[16];
+    ui[0] = 0;
+    if(bsp_init_boot_ui(ui, (int)sizeof(ui)) == 0 &&
+            strcmp(ui, "console") == 0) {
+        _boot_ui_console = true;
+        klog("init: boot config requests console UI\n");
+    }
+}
+
 /* Per-machine driver namespace, PCIe-owner path and rescue-console serial
  * daemon, answered at runtime by this machine's libbsp (bsp_init contract)
  * -- no platform macros. */
@@ -524,7 +545,10 @@ static void switch_sys(int32_t u_id, int32_t g_id) {
             break;
         i++;
     }
-    run_init("/etc/init.rd");
+    if(_boot_ui_console && access("/etc/init.console.rd", R_OK) == 0)
+        run_init("/etc/init.console.rd");
+    else
+        run_init("/etc/init.rd");
 }
 
 static void idle(void) {
@@ -582,6 +606,11 @@ int main(int argc, char** argv) {
             (run_before_vfs("/sbin/core") != 0 ||
              run_before_vfs("/sbin/vfsd") != 0))
         return -1;
+
+    /* Read the boot UI selection (raspix: config.txt on the FAT boot
+     * partition) before any SD daemon claims the controller. */
+    select_boot_ui();
+
     if(_direct_root && run_before_vfs("/sbin/sdfsd") != 0)
         return -1;
 

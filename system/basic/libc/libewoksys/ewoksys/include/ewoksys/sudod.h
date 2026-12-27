@@ -27,10 +27,22 @@ extern "C" {
  *   addi  status        - one of SUDOD_* below
  *   addi  shm_in        - shm ring id of the stdin pipe (on SUDOD_OK; the
  *                         client attaches the write end with vfs_pipe_attach)
+ *
+ * Request (SUDOD_SU), in proto order:
+ *   adds  target_user   - user to switch to ("root" by default)
+ *   adds  password      - target user's password ("" when caller is root)
+ *   addi  shm_out       - shm ring id of the stdout pipe (client is reader)
+ *   addi  shm_err       - shm ring id of the stderr pipe (client is reader)
+ *   addi  shm_ctl       - shm ring id of the control pipe (client is reader)
+ *
+ * SUDOD_SU authenticates the target account (not sudoers): root callers
+ * switch without a password, other callers must supply the target user's
+ * password. Reply has the same shape as SUDOD_EXEC.
  */
 
 enum {
 	SUDOD_EXEC = 0,
+	SUDOD_SU   = 1,
 };
 
 #define SUDOD_OK             0

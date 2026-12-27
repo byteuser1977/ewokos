@@ -436,11 +436,90 @@ static void do_sudod_exec(int from_pid, proto_t* in, proto_t* out) {
     PF->clear(out)->addi(out, SUDOD_OK)->addi(out, shm_in);
 }
 
+static void do_sudod_su(int from_pid, proto_t* in, proto_t* out) {
+    /* Trust the kernel's view of who is talking to us, never the payload. */
+    int cpid = proc_getpid(from_pid);
+    procinfo_t pinfo;
+    if(proc_info(cpid, &pinfo) != 0) {
+        PF->clear(out)->addi(out, SUDOD_ERR_INTERNAL);
+        return;
+    }
+    int caller_uid = pinfo.uid;
+
+    const char* target_user = proto_read_str(in);
+    const char* password = proto_read_str(in);
+    int shm_out = proto_read_int(in);
+    int shm_err = proto_read_int(in);
+    int shm_ctl = proto_read_int(in);
+
+    if(target_user == NULL || shm_out <= 0 || shm_err <= 0 || shm_ctl <= 0) {
+        PF->clear(out)->addi(out, SUDOD_ERR_INTERNAL);
+        return;
+    }
+
+    session_info_t target;
+    if(session_get_by_name(target_user, &target) != 0) {
+        PF->clear(out)->addi(out, SUDOD_ERR_USER);
+        return;
+    }
+
+    /* su authenticates the target account: root callers switch freely, other
+       callers must present the target user's password. */
+    if(caller_uid != 0) {
+        session_info_t tmp;
+        if(session_check(target_user, password != NULL ? password : "", &tmp) != 0) {
+            PF->clear(out)->addi(out, SUDOD_ERR_PASSWORD);
+            return;
+        }
+    }
+
+    const char* sh = target.cmd;
+    if(sh[0] == 0)
+        sh = "/bin/shell";
+    char cmdline[1024];
+    snprintf(cmdline, sizeof(cmdline), "%s", sh);
+
+    int in_r = open(PIPE_DEV_PATH, O_RDONLY);
+    if(in_r < 0) {
+        PF->clear(out)->addi(out, SUDOD_ERR_INTERNAL);
+        return;
+    }
+    fsinfo_t in_info;
+    if(vfs_get_by_fd(in_r, &in_info) != 0 || (int32_t)in_info.data <= 0) {
+        close(in_r);
+        PF->clear(out)->addi(out, SUDOD_ERR_INTERNAL);
+        return;
+    }
+    int shm_in = (int32_t)in_info.data;
+
+    int job = sudod_job_alloc();
+    if(job < 0) {
+        close(in_r);
+        PF->clear(out)->addi(out, SUDOD_ERR_INTERNAL);
+        return;
+    }
+
+    sudod_job_t* j = &_jobs[job];
+    j->in_r = in_r;
+    j->shm_out = shm_out;
+    j->shm_err = shm_err;
+    j->shm_ctl = shm_ctl;
+    j->target = target;
+    strncpy(j->cmdline, cmdline, sizeof(j->cmdline) - 1);
+    j->cmdline[sizeof(j->cmdline) - 1] = 0;
+    j->valid = 1;
+
+    PF->clear(out)->addi(out, SUDOD_OK)->addi(out, shm_in);
+}
+
 static void handle_ipc(int from_pid, int cmd, proto_t* in, proto_t* out, void* p) {
     (void)p;
     switch(cmd) {
     case SUDOD_EXEC:
         do_sudod_exec(from_pid, in, out);
+        return;
+    case SUDOD_SU:
+        do_sudod_su(from_pid, in, out);
         return;
     }
 }
