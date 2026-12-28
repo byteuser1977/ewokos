@@ -36,6 +36,7 @@ class MisaWM : public XWM {
 	  plus blur bleed for a thin frame edge without client-area glass, the
 	  whole window otherwise. EVERY ensureFrost branch must maintain exactly
 	  this height, so no path ever copies/blurs unread interior rows*/
+	bool wsBlurActive(xinfo_t* info);
 	int frostMaintH(xinfo_t* info, int fh);
 	/*(re)build frostCache from the real backdrop behind the window*/
 	void ensureFrost(graph_t* desktop_g, xinfo_t* info);

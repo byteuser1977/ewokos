@@ -3,6 +3,7 @@
 #include <string.h>
 #include <ewoksys/ipc.h>
 #include <ewoksys/syscall.h> //IPC_ERROR_RETRY
+#include <ewoksys/kernel_tic.h>
 #include <x/xwm.h>
 #include "xrender.h"
 #include "xwin.h"
@@ -42,10 +43,15 @@ static bool ws_blur_active(x_t* x, xwin_t* win) {
       in xwm's DRAW_FRAME), so the compositor sources the published buffer
       directly instead of compositing a stale ring: fresh content without
       the frost, exactly the degradation a dead xwm gives.*/
-    return x->config.xwm_theme.wsBlur != 0 &&
-            win->xinfo != NULL && win->xinfo->alpha &&
-            (win->xinfo->style & XWIN_STYLE_NO_WS_EFFECT) == 0 &&
-            x->xwm_down_ms == 0;
+    if(win->xinfo == NULL || !win->xinfo->alpha ||
+            x->config.xwm_theme.wsBlur == 0 ||
+            (win->xinfo->style & XWIN_STYLE_NO_WS_EFFECT) != 0 ||
+            x->xwm_down_ms != 0)
+        return false;
+    if((uint64_t)win->xinfo->wsr.w * (uint64_t)win->xinfo->wsr.h >
+            XWM_WS_BLUR_MAX_PIXELS)
+        return false;
+    return true;
 }
 
 /*whether the compositor should maintain a clean per-window backdrop snapshot.
@@ -136,6 +142,14 @@ static void win_mark_frame_dirty(x_t* x, xwin_t* win) {
         win->last_title[XWIN_TITLE_MAX - 1] = '\0';
         win->frame_dirty = true;
         win->frame_full = true; //title is decoration: redraw the whole ring
+    }
+
+    /*a translucent window's published workspace sits inside frame_g and the
+      rounded ring is cut over it; rebuild the (cheap, ring-retained) frame on
+      every content change so the new publish is always composited and the
+      corners stay cut even when the large-window ws blur sheet is skipped*/
+    if(win->dirty && win->xinfo->alpha && win->frame_g != NULL) {
+        win->frame_dirty = true;
     }
 
     /*the background effect mixes the desktop into the frame of an unfocused
@@ -335,6 +349,7 @@ static void prepare_win_content(x_t* x, xwin_t* win, bool backdrop_stable,
                 /*handed over but unanswered: keep it pending, draw_win
                   collects the reply before the next composite*/
                 win->frame_draw_ipc_id = ipc_id;
+                win->frame_draw_since_ms = kernel_tic_ms(0);
                 res = IPC_ERROR_RETRY;
                 break;
             }
@@ -345,11 +360,20 @@ static void prepare_win_content(x_t* x, xwin_t* win, bool backdrop_stable,
     if(res == 0) {
         win->backdrop_drawn_generation = win->backdrop_generation;
         win->frame_draw_failed = false;
+        win->frame_draw_since_ms = 0;
         xwm_draw_ok(x);
     }
     else {
         win->frame_draw_failed = true;
-        xwm_draw_failed(x);
+        if(win->frame_draw_ipc_id >= 0) {
+            /*still in flight: draw_win waits for the reply and only reports a
+              stall once the grace period passed, so a busy WM does not count
+              every normal timeout as a separate consecutive failure*/
+        }
+        else {
+            win->frame_draw_since_ms = 0;
+            xwm_draw_failed(x);
+        }
     }
     PF->clear(&in);
 }
@@ -379,12 +403,74 @@ int draw_desktop(x_t* x, uint32_t display_index) {
     if(display->g == NULL)
         return -1;
 
-    if(!check_xwm(x) || x->xwm_down_ms != 0) {
-        /*no xwm, or the breaker holds it down: the fallback desktop keeps
-          the rebuild complete without waiting on a peer that is not answering*/
+    if(!check_xwm(x)) {
+        /*no xwm: drop any orphaned request and paint the fallback so the
+          rebuild completes without waiting on a peer that is not there*/
+        x->desktop_draw_ipc_id = -1;
+        x->desktop_draw_since_ms = 0;
         draw_init_desktop(x, display);
         return 0;
-    }	
+    }
+
+    /*collect the single pending DRAW_DESKTOP before sending another: a
+      retry stacked while the previous request was queued behind a busy WM
+      used to multiply the queue and stall xserverd/desktop for seconds*/
+    if(x->desktop_draw_ipc_id >= 0) {
+        proto_t out;
+        PF->init(&out);
+        int res;
+        if(x->desktop_draw_display != display_index) {
+            /*the pending request targets another display: wait for it so
+              the WM cache stays ordered, then retry this display next step*/
+            PF->clear(&out);
+            return -1;
+        }
+        if(x->xwm_down_ms != 0) {
+            res = ipc_reply_try(x->xwm_pid, x->desktop_draw_ipc_id, &out);
+            if(res == IPC_ERROR_RETRY) {
+                PF->clear(&out);
+                return -1;
+            }
+        }
+        else {
+            ipc_poll_t poll = {0, 0};
+            uint32_t waited = 0;
+            while(true) {
+                res = ipc_reply_try(x->xwm_pid, x->desktop_draw_ipc_id, &out);
+                if(res != IPC_ERROR_RETRY)
+                    break;
+                if(waited >= X_XWM_CALL_BUDGET_US) {
+                    PF->clear(&out);
+                    uint64_t now = kernel_tic_ms(0);
+                    if(x->desktop_draw_since_ms != 0 &&
+                            (now - x->desktop_draw_since_ms) >= X_XWM_FRAME_GRACE_MS)
+                        xwm_draw_stalled(x);
+                    return -1; //keep display dirty, do not stack a retry
+                }
+                waited += ipc_poll_pause(&poll);
+            }
+        }
+        PF->clear(&out);
+        x->desktop_draw_ipc_id = -1;
+        x->desktop_draw_since_ms = 0;
+        if(res == 0) {
+            xwm_draw_ok(x);
+            return 0; //the late request already painted display->g
+        }
+        /*the request itself failed: account once, then fall back/retry*/
+        xwm_draw_failed(x);
+        if(x->xwm_down_ms != 0) {
+            draw_init_desktop(x, display);
+            return 0;
+        }
+        return -1;
+    }
+
+    if(x->xwm_down_ms != 0 && !xwm_usable(x)) {
+        /*breaker still holding xwm down: fallback desktop, probe later*/
+        draw_init_desktop(x, display);
+        return 0;
+    }
     else if(x->config.logo != NULL) {
         graph_free(x->config.logo);
         x->config.logo = NULL;
@@ -398,13 +484,50 @@ int draw_desktop(x_t* x, uint32_t display_index) {
 
     proto_t out;
     PF->init(&out);
-    int res = ipc_call_bounded(x->xwm_pid, XWM_CNTL_DRAW_DESKTOP, &in, &out,
-            X_XWM_CALL_BUDGET_US);
+    ipc_poll_t poll = {0, 0};
+    uint32_t waited = 0;
+    int ipc_id = ipc_call_try(x->xwm_pid, XWM_CNTL_DRAW_DESKTOP, &in, true);
+    while(ipc_id == IPC_ERROR_RETRY) {
+        if(waited >= X_XWM_CALL_BUDGET_US)
+            break;
+        waited += ipc_poll_pause(&poll);
+        ipc_id = ipc_call_try(x->xwm_pid, XWM_CNTL_DRAW_DESKTOP, &in, true);
+    }
+    int res = -1;
+    if(ipc_id >= 0) {
+        poll.tries = 0;
+        poll.step = 0;
+        while(true) {
+            res = ipc_reply_try(x->xwm_pid, ipc_id, &out);
+            if(res != IPC_ERROR_RETRY)
+                break;
+            if(waited >= X_XWM_CALL_BUDGET_US) {
+                x->desktop_draw_ipc_id = ipc_id;
+                x->desktop_draw_display = display_index;
+                x->desktop_draw_since_ms = kernel_tic_ms(0);
+                res = IPC_ERROR_RETRY;
+                break;
+            }
+            waited += ipc_poll_pause(&poll);
+        }
+    }
     PF->clear(&out);
     PF->clear(&in);
-    if(res != 0)
+    if(res == 0) {
+        xwm_draw_ok(x);
+        return 0;
+    }
+    if(x->desktop_draw_ipc_id >= 0) {
+        /*in flight: keep display dirty; next step collects it instead of
+          queuing another DRAW_DESKTOP behind the busy WM*/
         return -1;
-    return 0;
+    }
+    xwm_draw_failed(x);
+    if(x->xwm_down_ms != 0) {
+        draw_init_desktop(x, display);
+        return 0;
+    }
+    return -1;
 }
 
 /*the rect the drag frame outline is drawn at: the window rect without
@@ -657,7 +780,14 @@ int draw_win(graph_t* disp_g, x_t* x, xwin_t* win, grect_t* out_dmg) {
                     break;
                 if(waited >= X_XWM_CALL_BUDGET_US) {
                     PF->clear(&out);
-                    xwm_draw_failed(x);
+                    /*a full-window frost draw may legitimately outlast one
+                      poll budget; only count repeated timeouts once the
+                      request has been in flight past the grace period, so a
+                      single slow frame cannot trip the breaker by itself*/
+                    uint64_t now = kernel_tic_ms(0);
+                    if(win->frame_draw_since_ms != 0 &&
+                            (now - win->frame_draw_since_ms) >= X_XWM_FRAME_GRACE_MS)
+                        xwm_draw_stalled(x);
                     return 1; //still in flight: defer the whole window
                 }
                 waited += ipc_poll_pause(&poll);
@@ -665,6 +795,7 @@ int draw_win(graph_t* disp_g, x_t* x, xwin_t* win, grect_t* out_dmg) {
         }
         PF->clear(&out);
         win->frame_draw_ipc_id = -1;
+        win->frame_draw_since_ms = 0;
         if(res == 0) {
             /*the late draw painted the backdrop of ITS request, which may
               already be superseded: do NOT claim the current generation was

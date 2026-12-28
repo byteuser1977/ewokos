@@ -11,6 +11,15 @@ extern "C" {
 
 #define X_DEFAULT_XWM       "/sbin/x/xwm/opencde"
 
+/*A client-area ws_blur sheet larger than this many pixels is skipped: without
+  a g2d backend the WM blurs the whole window-local NOCACHE snapshot on the
+  CPU, which on a Pi-class CPU can outlast the compositor's draw budget and
+  trip its xwm circuit breaker. Large translucent windows still composite
+  their alpha content over the backdrop, just without the extra blur pass.
+  Shared by xserverd's ws_blur_active and the WM's frost/drawFrame gates so
+  both agree on whether the published workspace is blended into frame_g.*/
+#define XWM_WS_BLUR_MAX_PIXELS (200000)
+
 enum {
 	XWM_CNTL_DRAW_FRAME = 0,
 	XWM_CNTL_DRAW_DRAG_FRAME,

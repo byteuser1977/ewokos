@@ -185,16 +185,22 @@ void push_win(x_t* x, xwin_t* win) {
         }
     }
     else { 
+        /*normal windows stay below the launcher/dock layer; launcher windows
+          (dock, app drawer) stay above normal windows while remaining below
+          SYSTOP (statusbar). Insert above the topmost window in the same or a
+          lower layer so focus changes never bury the dock under an app.*/
+        int layer = (win->xinfo->style & XWIN_STYLE_LAUNCHER) != 0 ? 1 : 0;
         xwin_t* win_top = x->win_tail;
-        xwin_t* win_systop = NULL;
         while(win_top != NULL) {
             if(win_top->xinfo == NULL) {
                 win_top = win_top->prev;
                 continue;
             }
-            if((win_top->xinfo->style & XWIN_STYLE_SYSTOP) == 0)
+            uint32_t s = win_top->xinfo->style;
+            int top_layer = (s & XWIN_STYLE_SYSTOP) != 0 ? 2 :
+                    ((s & XWIN_STYLE_LAUNCHER) != 0 ? 1 : 0);
+            if(top_layer <= layer)
                 break;
-            win_systop = win_top;
             win_top = win_top->prev;
         }
 
@@ -208,19 +214,14 @@ void push_win(x_t* x, xwin_t* win) {
             win_top->next = win;
             win->prev = win_top;
         }
-        else {
+        else if(x->win_head != NULL) {
+            win->prev = NULL;
+            win->next = x->win_head;
+            x->win_head->prev = win;
             x->win_head = win;
-            if(win_systop != NULL)  {
-                if(win_systop->prev != NULL)
-                    win_systop->prev->next = win;
-
-                win->prev = win_systop->prev;
-                win_systop->prev = win;
-                win->next = win_systop;
-            }
-            else {
-                x->win_tail = win;
-            }
+        }
+        else {
+            x->win_head = x->win_tail = win;
         }
     }
     if(win->xinfo != NULL && win->xinfo->visible)

@@ -57,6 +57,18 @@ void xwm_draw_ok(x_t* x) {
           may still map shm ids that were freed and recycled meanwhile: drop
           its whole mapping cache before the next decoration draw reads it*/
         x_release_canvases(x, 0, NULL, -1);
+        /*the breaker fell back to the dot desktop and kept stale rings:
+          force one clean full rebuild once the WM answers again*/
+        x->xwm_healed = true;
+        x_dirty(x, -1);
+        for(xwin_t* w = x->win_head; w != NULL; w = w->next) {
+            if(w->xinfo == NULL)
+                continue;
+            w->dirty = true;
+            w->frame_dirty = true;
+            w->frame_full = true;
+            w->shadow_valid = false;
+        }
     }
     x->xwm_fail_streak = 0;
     x->xwm_down_ms = 0;
@@ -72,6 +84,17 @@ void xwm_draw_failed(x_t* x) {
         uint64_t now = kernel_tic_ms(0);
         x->xwm_down_ms = (now == 0) ? 1 : now;
     }
+}
+
+/*a single request has been unanswered past the grace period: the WM is
+  wedged, not merely slow. The old loop counted every 30ms poll timeout, so
+  one busy full-window blur tripped the breaker within ~180ms.*/
+void xwm_draw_stalled(x_t* x) {
+    if(x->xwm_down_ms != 0)
+        return;
+    if(x->xwm_fail_streak < X_XWM_FAIL_LIMIT - 1)
+        x->xwm_fail_streak = X_XWM_FAIL_LIMIT - 1;
+    xwm_draw_failed(x);
 }
 
 bool xwm_usable(x_t* x) {
@@ -126,6 +149,7 @@ void x_drain_frame_draw(x_t* x, xwin_t* win) {
     }
     PF->clear(&out);
     win->frame_draw_ipc_id = -1;
+    win->frame_draw_since_ms = 0;
 }
 
 void x_dirty(x_t* x, int32_t display_index) {
@@ -281,6 +305,7 @@ static int32_t read_config(x_t* x, const char* fname) {
 static int x_init(x_t* x, const char* display_man) {
     memset(x, 0, sizeof(x_t));
     x->xwm_pid = -1;
+    x->desktop_draw_ipc_id = -1;
     for(uint32_t i = 0; i < DISP_MAX; i++) {
         x->displays[i].g_shm_id = -1;
     }

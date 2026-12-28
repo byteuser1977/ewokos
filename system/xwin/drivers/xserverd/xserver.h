@@ -54,6 +54,9 @@
   slowness never trips it: one answered draw resets the streak. */
 #define X_XWM_FAIL_LIMIT 6
 #define X_XWM_PROBE_MS 2000
+/*a single in-flight DRAW_FRAME is allowed this long (ms) to answer before the
+  breaker starts counting repeated poll timeouts on it as failures*/
+#define X_XWM_FRAME_GRACE_MS 1000
 
 /* cadence for probing every /dev/keyb* daemon for a physical-keyboard
    connection: while one is attached the on-screen XIM stays hidden. The
@@ -176,6 +179,12 @@ typedef struct st_xwin {
 	  write into frame_g must never race the composite, and stacked requests
 	  would each carry a backdrop shm that may be long recycled.*/
 	int frame_draw_ipc_id; //-1 = none pending
+
+	/*tic (ms) when the current pending DRAW_FRAME was handed to xwm. A slow
+	  full-window frost draw can legitimately outlast one poll budget; only a
+	  request still unanswered after X_XWM_FRAME_GRACE_MS counts as a repeated
+	  breaker failure, so one slow frame cannot drive xwm into degraded mode.*/
+	uint64_t frame_draw_since_ms;
 
 	grect_t r_title;
 	grect_t r_close;
@@ -363,6 +372,15 @@ typedef struct {
 	  polling a peer that is not answering. */
 	uint32_t xwm_fail_streak;
 	uint64_t xwm_down_ms;
+	/*set when the breaker heals: the next repaint must rebuild the desktop
+	  and every decoration ring instead of keeping the degraded fallback*/
+	bool xwm_healed;
+
+	/*one DRAW_DESKTOP in flight at a time: retrying while the previous one
+	  is still queued behind a busy xwm stacks requests and stalls the WM*/
+	int desktop_draw_ipc_id; //-1 = none pending
+	uint32_t desktop_draw_display;
+	uint64_t desktop_draw_since_ms;
 
 	bool show_cursor;
 	cursor_t cursor;
@@ -520,6 +538,7 @@ bool check_xwm(x_t* x);
 bool xwm_usable(x_t* x);
 void xwm_draw_ok(x_t* x);
 void xwm_draw_failed(x_t* x);
+void xwm_draw_stalled(x_t* x);
 void x_release_canvases(x_t* x, ewokos_addr_t win, const int32_t* ids, int count);
 void x_drain_frame_draw(x_t* x, xwin_t* win);
 void x_free_canvas(x_t* x, graph_t* g);

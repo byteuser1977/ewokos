@@ -211,6 +211,8 @@ int xserver_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, proto_t
           the breaker must not keep the new one locked out*/
         x->xwm_fail_streak = 0;
         x->xwm_down_ms = 0;
+        x->desktop_draw_ipc_id = -1;
+        x->desktop_draw_since_ms = 0;
         x_dirty(x, -1);
     }
     else if(cmd == X_DCNTL_UNSET_XWM) {
@@ -220,6 +222,8 @@ int xserver_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, proto_t
         x->xwm_changed = false;
         x->xwm_fail_streak = 0;
         x->xwm_down_ms = 0;
+        x->desktop_draw_ipc_id = -1;
+        x->desktop_draw_since_ms = 0;
         x_dirty(x, -1);
     }
     else if(cmd == X_DCNTL_INPUT) {
@@ -352,6 +356,8 @@ int xserver_step(vdevice_t* dev, void* p) {
         x->xwm_changed = false;
         x->xwm_fail_streak = 0;
         x->xwm_down_ms = 0;
+        x->desktop_draw_ipc_id = -1;
+        x->desktop_draw_since_ms = 0;
         x_dirty(x, -1);
         x_step_unlock(x);
 

@@ -104,6 +104,14 @@ MisaWM::FrostSlot* MisaWM::frostSlotFor(ewokos_addr_t win) {
 	return slot;
 }
 
+bool MisaWM::wsBlurActive(xinfo_t* info) {
+	if(info == NULL || !info->alpha ||
+			xwm.theme.wsBlur <= 0 ||
+			(info->style & XWIN_STYLE_NO_WS_EFFECT) != 0)
+		return false;
+	return (uint64_t)info->wsr.w * (uint64_t)info->wsr.h <= XWM_WS_BLUR_MAX_PIXELS;
+}
+
 int MisaWM::frostMaintH(xinfo_t* info, int fh) {
 	/*Only the pixels the glass actually shows need to be kept blurred. With a
 	  1-logical-px frame edge (too thin to frost, so drawFrame skips the border
@@ -123,7 +131,7 @@ int MisaWM::frostMaintH(xinfo_t* info, int fh) {
 	uint32_t thinEdge = (uint32_t)X::hidpiSize(1);
 	if(thinEdge < 1)
 		thinEdge = 1;
-	if(xwm.theme.frameW <= thinEdge && !(info->alpha && xwm.theme.wsBlur > 0)) {
+	if(xwm.theme.frameW <= thinEdge && !wsBlurActive(info)) {
 		int fhM = (int)xwm.theme.titleH + 2*(int)xwm.theme.frameBlur + 2;
 		if(fhM > fh)
 			fhM = fh;
@@ -533,7 +541,7 @@ void MisaWM::drawFrame(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g, xinf
 	  back over it with alpha. Opaque content covers the glass completely and
 	  looks as before; translucent content now blends over the blurred
 	  backdrop instead of the raw copy prepare_win_content put here.*/
-	if(info->alpha && xwm.theme.wsBlur > 0 && (info->style & XWIN_STYLE_NO_WS_EFFECT) == 0) {
+	if(wsBlurActive(info)) {
 		grect_t ws = {(int)info->wsr.x - (int)info->winr.x, (int)info->wsr.y - (int)info->winr.y,
 				(int)info->wsr.w, (int)info->wsr.h};
 		grect_t fr = {r->x, r->y, fw, fh};

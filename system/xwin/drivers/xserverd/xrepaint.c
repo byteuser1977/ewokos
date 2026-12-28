@@ -600,7 +600,9 @@ void x_repaint(x_t* x, uint32_t display_index) {
       whole scene again (the desktop and every window are idempotent) and
       only a complete picture is ever flushed. rebuild_held tells the fast
       cursor path the back buffer is incomplete until that rebuild lands.*/
-    display->dirty = desktop_retry || deferred_full;
+    display->dirty = desktop_retry || deferred_full || x->xwm_healed;
+    if(x->xwm_healed)
+        x->xwm_healed = false;
     display->rebuild_held = deferred_full;
     /*a window skipped because its painter was mid-frame still owes its picture*/
     if(paint_retry)

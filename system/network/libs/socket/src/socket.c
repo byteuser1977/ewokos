@@ -79,7 +79,11 @@ static int do_vfs_fcntl(int fd, int cmd, proto_t* arg_in, proto_t* arg_out){
          * otherwise sleep the whole process on the second empty attempt.
          */
         if(wait_event != 0 && (vfs_get_flags(fd) & O_NONBLOCK)) {
-            errno = EAGAIN;
+            /* POSIX: a non-blocking connect whose SYN is still in flight
+               reports EINPROGRESS, so poll(POLLOUT)/SO_ERROR callers (TLS
+               clients) wait for the handshake instead of treating it as a
+               hard connect failure. Other commands keep EAGAIN. */
+            errno = (cmd == SOCK_CONNECT) ? EINPROGRESS : EAGAIN;
             return -1;
         }
         if(wait_event == 0 || info.node == 0) {
