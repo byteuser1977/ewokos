@@ -111,7 +111,8 @@
 - `session.rs`：唯一会话 JSONL 读写/修复/裁剪实现；追加写失败/裁剪必须原子写回；测试覆盖损坏尾行、孤儿 tool、裁剪至 ≤192 KiB。
 - `llm/`：`LlmAdapter` trait；OpenAI 兼容解析集中在 `openai.rs`（SSE 缓冲、多行 `data:`、半行/UTF-8 跨 chunk、`[DONE]` 截断检测、错误脱敏）；mock 行为保持计划默认规则（含“列出”/`list` 触发，源码用转义保留关键词）。
 - `tools/`：管线固定 `pre_execute → guards → execute → post_execute`，外部只能调用 `execute_pipeline`；`execute_inner` 保持私有。新增工具必须实现 `Tool::spec/guard/execute`，并同步 `prompt.rs` 工具规则、`config.rs` 默认 `disabled_tools`、C 侧护栏（如涉及 shell 提议）与测试。
-- `agent.rs`：只负责循环编排（最大步数、工具调用回填、终止条件、会话事件落盘），不得混入 HTTP/TLS/平台细节。
+- `agent.rs`：只负责循环编排（最大步数、工具调用回填、终止条件、会话事件落盘），不得混入 HTTP/TLS/平台细节；可选 `AgentObserver` 仅上报生命周期/思考增量事件，不改变执行与输出契约。
+- `progress.rs`：CLI 思维链与工具进度 UI 观察器；所有内容仅写 `stderr`，默认仅 `is_stderr_tty()` 开启；只使用 ASCII 标签与 CR 单行刷新，模型文本必须先脱敏再显示/写会话，过滤 ESC/C0/C1 控制字符并限制展示长度，严禁污染 stdout 答案或 `@@EWOK_AI_CMD@@` 标记。
 - `prompt.rs`：仅拼接系统提示词分段；环境摘要（cwd/PATH）来自 `Context`，不直接读环境变量。
 - `cli.rs`：参数解析、子命令分发、退出码映射、审计写入；业务逻辑不得绕过 `AgentLoop`/`ToolRegistry`。
 
@@ -120,8 +121,8 @@
 - `ai-ewokos`/`ai-linux` 只实现 `Platform`/`HttpClient` 与 `main` 入口；所有路径/权限/时间/熵/网络细节在平台层完成，Rust 核心不得直接 `stat`/`open`/`socket`。
 - 平台层新增方法须同步更新 `platform.rs` trait 文档、两侧实现、测试桩（`MemPlatform` 等）与计划契约说明；保持 `ai_cli_run(args, p, h) -> i32` 签名不变。
 - `ai_bridge.c` 只承担：路由/启用判定、子进程管道与超时、输出解析、确认交互、C 侧护栏、执行 `exec_segment`、C 审计；不得重复实现业务/HTTP/会话逻辑。
-- **解析一致性**：`ai_bridge.c` 的 `;`/`|`/`>`/`<` 切分与 `cmain.c` argv 归一必须与 `shell.c` 的实际执行解析、`ai-core/tools/guards.rs` 的 Rust 护栏逐字节等价。任何 shell 解析逻辑修改必须同步修改这三处并增加差分/对拍测试（随机变异 + 白名单）。
-- 新增 shell 配置项或 C 侧护栏名单时，须同时评估 `ai-core` 首层护栏与 C 兜底护栏的一致性，不能只改一层。
+- **解析一致性**：`ai_bridge.c` 的 `;`/`|`/`>`/`<` 切分与 `cmain.c` argv 归一必须与 `shell.c` 的实际执行解析、`ai-core/tools/guards.rs` 的 Rust 护栏逐字节等价（分号切分严格按 `shell.c find_unquoted_semicolon`：仅 `"` 切换引号状态，`'` 与 `\` 不保护 `;`；空白判空仅含空格/`\t`/`\r`/`\n`；三层统一拒绝除 `\t` 外 C0 控制字符及 `0x7F`，防 NUL 截断与终端欺骗）；Linux `ai.sh` 二次护栏同样对齐。任何 shell 解析逻辑修改必须同步修改各层并增加差分/对拍测试（随机变异 + 白名单 + 相对 `shell.c` 危险执行模型 0 绕过）。
+- 新增 shell 配置项或 C 侧护栏名单时，须同时评估 `ai-core` 首层护栏与 C 兜底护栏的一致性，不能只改一层。C 兜底必须从 `/etc/ai/ai.json`、`/etc/ai/policy.json`、`$HOME/.ai/ai.json`、`$HOME/.ai/policy.json` 合并自定义 `deny_commands` 到默认名单（并集）；使用严格有界 JSON 解析（拒绝注释、尾随逗号、非法代理项/NUL、深度 >64、非 UTF-8、NUL 字节），单文件解析失败仅回滚该文件增量并保留默认 fail-closed 名单，输出英文告警。
 
 ### 5.3 文件与目录约定
 

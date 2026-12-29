@@ -31,6 +31,21 @@
 #define TCP_OPT_WS_LEN 3
 #define TCP_MAX_WSCALE 14
 
+/*
+ * Path-MTU-safe MSS cap.
+ *
+ * This stack has no PMTU discovery: it sends IP packets up to the interface
+ * MTU (1500 on wlan/eth) and leaves fragmentation to the network. On PPPoE
+ * links (MTU 1492) and some NAT paths, full-size 1500-byte IP packets are
+ * dropped instead of fragmented, so TCP segments larger than 1452 payload
+ * bytes are never ACKed and the connection dies at the retransmit deadline
+ * (seen on raspix as HTTPS POST failing with
+ * "invalid read code: -1 errno=104 ssl_err=31"). Clamp the MSS - both the
+ * segments we send and the MSS option we advertise in SYN - to the PPPoE-safe
+ * 1452 bytes. Loopback keeps its full MTU so local transfers are unaffected.
+ */
+#define TCP_MSS_MAX_SAFE 1452
+
 #define TCP_FLG_IS(x, y) ((x & 0x3f) == (y))
 #define TCP_FLG_ISSET(x, y) ((x & 0x3f) & (y) ? 1 : 0)
 
@@ -282,12 +297,28 @@ tcp_send_window(const struct tcp_pcb *pcb)
     return MIN(pcb->snd.wnd, pcb->cwnd);
 }
 
+static uint16_t
+tcp_iface_mss(struct ip_iface *iface)
+{
+    struct net_device *dev;
+    uint16_t mss;
+
+    if (!iface)
+        return 536;
+    dev = NET_IFACE(iface)->dev;
+    if (!dev || dev->mtu <= (IP_HDR_SIZE_MIN + sizeof(struct tcp_hdr)))
+        return 536;
+    mss = (uint16_t)(dev->mtu - (IP_HDR_SIZE_MIN + sizeof(struct tcp_hdr)));
+    if (!(dev->flags & NET_DEVICE_FLAG_LOOPBACK) && mss > TCP_MSS_MAX_SAFE)
+        mss = TCP_MSS_MAX_SAFE;
+    return mss;
+}
+
 static void
 tcp_cc_init(struct tcp_pcb *pcb)
 {
     struct ip_iface *iface = ip_route_get_iface(pcb->local.addr);
-    pcb->mss = iface ? NET_IFACE(iface)->dev->mtu -
-        (IP_HDR_SIZE_MIN + sizeof(struct tcp_hdr)) : 536;
+    pcb->mss = tcp_iface_mss(iface);
     /* RFC 6928 initial window; retransmit storage also bounds growth. */
     pcb->cwnd = MIN(10u * pcb->mss, MAX(2u * pcb->mss, 14600u));
     pcb->ssthresh = TCP_RETRANSMIT_QUEUE_MAX * pcb->mss;
@@ -860,6 +891,13 @@ tcp_retransmit_queue_emit(void *arg, void *data)
             memory_free(entry);
         }
         tcp_sched_wakeup_all(pcb);
+        /*
+         * Unlike tcp_pcb_release(), this path keeps the CLOSED pcb so the app
+         * can observe the error; wake the VFS waiters explicitly or a process
+         * blocked in recv()/poll() stays parked until its own socket timeout.
+         */
+        task_wakeup_tcp_readers(indexof(pcbs, pcb));
+        task_wakeup_tcp_writers(indexof(pcbs, pcb));
         return;
     }
     timeout = entry->last;
@@ -880,6 +918,8 @@ tcp_retransmit_queue_emit(void *arg, void *data)
                 memory_free(entry);
             }
             tcp_sched_wakeup_all(pcb);
+            task_wakeup_tcp_readers(indexof(pcbs, pcb));
+            task_wakeup_tcp_writers(indexof(pcbs, pcb));
             return;
         }
         if (!entry->tx_pending && entry->len && pcb->mss) {
@@ -964,11 +1004,8 @@ tcp_output_segment(uint32_t seq, uint32_t ack, uint8_t flg, uint16_t wnd, uint8_
      */
     if (TCP_FLG_ISSET(flg, TCP_FLG_SYN)) {
         struct ip_iface *iface = ip_route_get_iface(local->addr);
-        uint16_t mss = 536;
+        uint16_t mss = tcp_iface_mss(iface);
 
-        if (iface) {
-            mss = NET_IFACE(iface)->dev->mtu - (IP_HDR_SIZE_MIN + sizeof(struct tcp_hdr));
-        }
         opts[0] = TCP_OPT_MSS;
         opts[1] = TCP_OPT_MSS_LEN;
         opts[2] = (uint8_t)(mss >> 8);
@@ -2268,6 +2305,22 @@ tcp_connect(int id, struct ip_endpoint *foreign)
         mutex_unlock(&mutex);
         return -1;
     case TCP_PCB_STATE_CLOSED:
+        /*
+         * A connect that timed out / was reset / failed to transmit leaves the
+         * pcb CLOSED with a close_reason. The blocked VFS connect retry comes
+         * back through here; report the failure instead of silently starting
+         * a new SYN (which would retry forever). Consume the reason so a later
+         * connect() on the same socket can still start fresh.
+         */
+        if (pcb->close_reason != 0) {
+            int reason = pcb->close_reason;
+            pcb->close_reason = 0;
+            errno = reason == 1 ? ECONNRESET :
+                    reason == 2 ? ETIMEDOUT :
+                    reason == 4 ? EINTR : EIO;
+            mutex_unlock(&mutex);
+            return -1;
+        }
         break;
     default:
         errorf("connect invalid state: %d", pcb->state);
@@ -2948,7 +3001,8 @@ tcp_receive(int id, uint32_t gen, uint8_t *data, size_t size)
 
     switch (pcb->state) {
     case TCP_PCB_STATE_CLOSED:
-        errno = ECONNRESET;
+        /* Match tcp_send(): a retransmit timeout is a timeout, not a peer RST. */
+        errno = (pcb->close_reason == 2) ? ETIMEDOUT : ECONNRESET;
         mutex_unlock(&mutex);
         return -1;
     case TCP_PCB_STATE_LISTEN:

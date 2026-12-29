@@ -176,7 +176,505 @@ static const char* basename_of(const char* p) {
     return (slash != NULL) ? slash + 1 : p;
 }
 
-static int in_deny_list(const char* head) {
+#define AI_POLICY_MAX_BYTES (1024 * 1024)
+#define AI_POLICY_MAX_DEPTH 64
+#define AI_POLICY_MAX_EXTRA_DENY 256
+
+/* Heap-allocated string set holding the union of custom deny_commands entries from
+ * all four config layers; bounded count and input bytes prevent unbounded growth. */
+typedef struct {
+    char* items[AI_POLICY_MAX_EXTRA_DENY];
+    int count;
+} ExtraDenyList;
+
+typedef struct {
+    const char* cur;
+    const char* end;
+} PolicyParser;
+
+static void policy_extra_free(ExtraDenyList* list) {
+    if(list == NULL)
+        return;
+    for(int i = 0; i < list->count; i++)
+        free(list->items[i]);
+    free(list);
+}
+
+static void policy_extra_rollback(ExtraDenyList* list, int saved_count) {
+    while(list->count > saved_count) {
+        list->count--;
+        free(list->items[list->count]);
+        list->items[list->count] = NULL;
+    }
+}
+
+static int policy_extra_push(ExtraDenyList* list, char* item) {
+    if(item == NULL)
+        return -1;
+    for(int i = 0; i < list->count; i++) {
+        if(strcmp(list->items[i], item) == 0) {
+            free(item);
+            return 0;
+        }
+    }
+    if(list->count >= AI_POLICY_MAX_EXTRA_DENY) {
+        free(item);
+        return -1;
+    }
+    list->items[list->count++] = item;
+    return 0;
+}
+
+static int policy_hex4(const char* s, unsigned* value) {
+    unsigned v = 0;
+    for(int i = 0; i < 4; i++) {
+        char c = s[i];
+        unsigned d;
+        if(c >= '0' && c <= '9')
+            d = (unsigned)(c - '0');
+        else if(c >= 'a' && c <= 'f')
+            d = (unsigned)(c - 'a' + 10);
+        else if(c >= 'A' && c <= 'F')
+            d = (unsigned)(c - 'A' + 10);
+        else
+            return -1;
+        v = (v << 4) | d;
+    }
+    *value = v;
+    return 0;
+}
+
+/* Validate one raw UTF-8 sequence (reject overlong, surrogate, >U+10FFFF, truncation). */
+static int policy_utf8_len(const char* p, const char* end) {
+    unsigned char c = (unsigned char)p[0];
+    int len = 0;
+    if(c >= 0xc2 && c <= 0xdf)
+        len = 2;
+    else if(c >= 0xe0 && c <= 0xef)
+        len = 3;
+    else if(c >= 0xf0 && c <= 0xf4)
+        len = 4;
+    else
+        return 0;
+    if((size_t)(end - p) < (size_t)len)
+        return 0;
+    for(int i = 1; i < len; i++) {
+        unsigned char cc = (unsigned char)p[i];
+        if(cc < 0x80 || cc > 0xbf)
+            return 0;
+    }
+    if(c == 0xe0 && (unsigned char)p[1] < 0xa0)
+        return 0;
+    if(c == 0xed && (unsigned char)p[1] >= 0xa0)
+        return 0;
+    if(c == 0xf0 && (unsigned char)p[1] < 0x90)
+        return 0;
+    if(c == 0xf4 && (unsigned char)p[1] >= 0x90)
+        return 0;
+    return len;
+}
+
+/* Strict JSON string decoder: returns malloc'd NUL-free string or NULL on invalid syntax/UTF-8/escape. */
+static char* policy_parse_string(PolicyParser* ps) {
+    if(ps->cur >= ps->end || *ps->cur != '"')
+        return NULL;
+    size_t cap = (size_t)(ps->end - ps->cur);
+    char* out = (char*)malloc(cap + 1);
+    if(out == NULL)
+        return NULL;
+    const char* s = ps->cur + 1;
+    size_t n = 0;
+    while(s < ps->end) {
+        unsigned char c = (unsigned char)*s++;
+        if(c == '"') {
+            out[n] = 0;
+            ps->cur = s;
+            return out;
+        }
+        if(c < 0x20) {
+            free(out);
+            return NULL;
+        }
+        if(c == '\\') {
+            if(s >= ps->end)
+                break;
+            char esc = *s++;
+            char simple = 0;
+            switch(esc) {
+                case '"': simple = '"'; break;
+                case '\\': simple = '\\'; break;
+                case '/': simple = '/'; break;
+                case 'b': simple = '\b'; break;
+                case 'f': simple = '\f'; break;
+                case 'n': simple = '\n'; break;
+                case 'r': simple = '\r'; break;
+                case 't': simple = '\t'; break;
+                case 'u': {
+                    unsigned cp = 0;
+                    if((size_t)(ps->end - s) < 4 || policy_hex4(s, &cp) != 0)
+                        goto fail;
+                    s += 4;
+                    if(cp >= 0xd800 && cp <= 0xdbff) {
+                        if((size_t)(ps->end - s) < 6 || s[0] != '\\' || s[1] != 'u')
+                            goto fail;
+                        unsigned low = 0;
+                        if(policy_hex4(s + 2, &low) != 0 || low < 0xdc00 || low > 0xdfff)
+                            goto fail;
+                        s += 6;
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    else if((cp >= 0xdc00 && cp <= 0xdfff) || cp == 0) {
+                        goto fail;
+                    }
+                    if(cp < 0x80) {
+                        out[n++] = (char)cp;
+                    }
+                    else if(cp < 0x800) {
+                        out[n++] = (char)(0xc0 | (cp >> 6));
+                        out[n++] = (char)(0x80 | (cp & 0x3f));
+                    }
+                    else if(cp < 0x10000) {
+                        out[n++] = (char)(0xe0 | (cp >> 12));
+                        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                        out[n++] = (char)(0x80 | (cp & 0x3f));
+                    }
+                    else {
+                        out[n++] = (char)(0xf0 | (cp >> 18));
+                        out[n++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+                        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                        out[n++] = (char)(0x80 | (cp & 0x3f));
+                    }
+                    continue;
+                }
+                default:
+                    goto fail;
+            }
+            out[n++] = simple;
+        }
+        else if(c < 0x80) {
+            out[n++] = (char)c;
+        }
+        else {
+            const char* start = s - 1;
+            int ulen = policy_utf8_len(start, ps->end);
+            if(ulen <= 0)
+                goto fail;
+            memcpy(out + n, start, (size_t)ulen);
+            n += (size_t)ulen;
+            s = start + ulen;
+        }
+    }
+fail:
+    free(out);
+    return NULL;
+}
+
+static void policy_ws(PolicyParser* ps) {
+    while(ps->cur < ps->end) {
+        char c = *ps->cur;
+        if(c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            break;
+        ps->cur++;
+    }
+}
+
+static int policy_skip_value(PolicyParser* ps, int depth) {
+    if(depth > AI_POLICY_MAX_DEPTH)
+        return -1;
+    policy_ws(ps);
+    if(ps->cur >= ps->end)
+        return -1;
+    char c = *ps->cur;
+    if(c == '"') {
+        char* s = policy_parse_string(ps);
+        if(s == NULL)
+            return -1;
+        free(s);
+        return 0;
+    }
+    if(c == '{') {
+        ps->cur++;
+        policy_ws(ps);
+        if(ps->cur < ps->end && *ps->cur == '}') {
+            ps->cur++;
+            return 0;
+        }
+        while(1) {
+            char* key = policy_parse_string(ps);
+            if(key == NULL)
+                return -1;
+            free(key);
+            policy_ws(ps);
+            if(ps->cur >= ps->end || *ps->cur != ':')
+                return -1;
+            ps->cur++;
+            if(policy_skip_value(ps, depth + 1) != 0)
+                return -1;
+            policy_ws(ps);
+            if(ps->cur >= ps->end)
+                return -1;
+            if(*ps->cur == '}') {
+                ps->cur++;
+                return 0;
+            }
+            if(*ps->cur != ',')
+                return -1;
+            ps->cur++;
+            policy_ws(ps);
+        }
+    }
+    if(c == '[') {
+        ps->cur++;
+        policy_ws(ps);
+        if(ps->cur < ps->end && *ps->cur == ']') {
+            ps->cur++;
+            return 0;
+        }
+        while(1) {
+            if(policy_skip_value(ps, depth + 1) != 0)
+                return -1;
+            policy_ws(ps);
+            if(ps->cur >= ps->end)
+                return -1;
+            if(*ps->cur == ']') {
+                ps->cur++;
+                return 0;
+            }
+            if(*ps->cur != ',')
+                return -1;
+            ps->cur++;
+            policy_ws(ps);
+        }
+    }
+    const char* lit = NULL;
+    size_t llen = 0;
+    if(c == 't') { lit = "true"; llen = 4; }
+    else if(c == 'f') { lit = "false"; llen = 5; }
+    else if(c == 'n') { lit = "null"; llen = 4; }
+    if(lit != NULL) {
+        if((size_t)(ps->end - ps->cur) < llen || memcmp(ps->cur, lit, llen) != 0)
+            return -1;
+        ps->cur += llen;
+        return 0;
+    }
+    /* Strict RFC 8259 number grammar. */
+    const char* p = ps->cur;
+    if(p < ps->end && *p == '-')
+        p++;
+    if(p >= ps->end || *p < '0' || *p > '9')
+        return -1;
+    if(*p == '0') {
+        p++;
+        if(p < ps->end && *p >= '0' && *p <= '9')
+            return -1;
+    }
+    else {
+        while(p < ps->end && *p >= '0' && *p <= '9')
+            p++;
+    }
+    if(p < ps->end && *p == '.') {
+        p++;
+        if(p >= ps->end || *p < '0' || *p > '9')
+            return -1;
+        while(p < ps->end && *p >= '0' && *p <= '9')
+            p++;
+    }
+    if(p < ps->end && (*p == 'e' || *p == 'E')) {
+        p++;
+        if(p < ps->end && (*p == '+' || *p == '-'))
+            p++;
+        if(p >= ps->end || *p < '0' || *p > '9')
+            return -1;
+        while(p < ps->end && *p >= '0' && *p <= '9')
+            p++;
+    }
+    ps->cur = p;
+    return 0;
+}
+
+/* Mirror Rust json_str_array: non-string elements are skipped, string entries are unioned. */
+static int policy_parse_deny_value(PolicyParser* ps, ExtraDenyList* extra, int depth) {
+    policy_ws(ps);
+    if(ps->cur >= ps->end || *ps->cur != '[')
+        return policy_skip_value(ps, depth);
+    ps->cur++;
+    policy_ws(ps);
+    if(ps->cur < ps->end && *ps->cur == ']') {
+        ps->cur++;
+        return 0;
+    }
+    while(1) {
+        policy_ws(ps);
+        if(ps->cur < ps->end && *ps->cur == '"') {
+            char* item = policy_parse_string(ps);
+            if(policy_extra_push(extra, item) != 0)
+                return -1;
+        }
+        else if(policy_skip_value(ps, depth + 1) != 0) {
+            return -1;
+        }
+        policy_ws(ps);
+        if(ps->cur >= ps->end)
+            return -1;
+        if(*ps->cur == ']') {
+            ps->cur++;
+            return 0;
+        }
+        if(*ps->cur != ',')
+            return -1;
+        ps->cur++;
+        policy_ws(ps);
+    }
+}
+
+static int policy_parse_top(PolicyParser* ps, ExtraDenyList* extra) {
+    policy_ws(ps);
+    if(ps->cur >= ps->end || *ps->cur != '{')
+        return -1;
+    ps->cur++;
+    policy_ws(ps);
+    if(ps->cur < ps->end && *ps->cur == '}') {
+        ps->cur++;
+        policy_ws(ps);
+        return ps->cur == ps->end ? 0 : -1;
+    }
+    while(1) {
+        policy_ws(ps);
+        char* key = policy_parse_string(ps);
+        if(key == NULL)
+            return -1;
+        policy_ws(ps);
+        if(ps->cur >= ps->end || *ps->cur != ':') {
+            free(key);
+            return -1;
+        }
+        ps->cur++;
+        int rc = 0;
+        if(strcmp(key, "deny_commands") == 0)
+            rc = policy_parse_deny_value(ps, extra, 1);
+        else
+            rc = policy_skip_value(ps, 1);
+        free(key);
+        if(rc != 0)
+            return -1;
+        policy_ws(ps);
+        if(ps->cur >= ps->end)
+            return -1;
+        if(*ps->cur == '}') {
+            ps->cur++;
+            policy_ws(ps);
+            return ps->cur == ps->end ? 0 : -1;
+        }
+        if(*ps->cur != ',')
+            return -1;
+        ps->cur++;
+    }
+}
+
+/* Malformed/missing policy files never remove default deny entries (fail-closed defaults preserved). */
+static void load_policy_deny_file(const char* path, ExtraDenyList* extra) {
+    int fd = open(path, O_RDONLY);
+    if(fd < 0)
+        return;
+    char* buf = (char*)malloc(AI_POLICY_MAX_BYTES + 1);
+    if(buf == NULL) {
+        close(fd);
+        return;
+    }
+    size_t len = 0;
+    int io_err = 0;
+    while(len < AI_POLICY_MAX_BYTES) {
+        ssize_t n = read(fd, buf + len, AI_POLICY_MAX_BYTES - len);
+        if(n > 0) {
+            len += (size_t)n;
+            continue;
+        }
+        if(n < 0 && errno == EINTR)
+            continue;
+        if(n < 0)
+            io_err = 1;
+        break;
+    }
+    char extra_byte = 0;
+    ssize_t overflow_n = 0;
+    if(!io_err && len == AI_POLICY_MAX_BYTES) {
+        overflow_n = read(fd, &extra_byte, 1);
+        if(overflow_n != 0)
+            io_err = 1;
+    }
+    close(fd);
+
+    int saved_count = extra->count;
+    int valid = !io_err && len > 0 && memchr(buf, 0, len) == NULL;
+    PolicyParser ps = {buf, buf + len};
+    if(valid && policy_parse_top(&ps, extra) != 0)
+        valid = 0;
+    free(buf);
+    if(!valid) {
+        policy_extra_rollback(extra, saved_count);
+        char warn[FS_FULL_NAME_MAX + 96];
+        int wn = snprintf(warn, sizeof(warn),
+                "ai bridge: warning: invalid policy JSON in %s; custom deny_commands from this file ignored\n", path);
+        if(wn > 0) {
+            size_t wl = (size_t)wn < sizeof(warn) ? (size_t)wn : sizeof(warn) - 1;
+            if(write(2, warn, wl) < 0) {
+                /* Warning output is best-effort and never changes guard decisions. */
+            }
+        }
+    }
+}
+
+static void load_extra_deny(ExtraDenyList* extra) {
+    load_policy_deny_file("/etc/ai/ai.json", extra);
+    load_policy_deny_file("/etc/ai/policy.json", extra);
+
+    /* Match pathutil::home_dir for ASCII env paths: trim leading/trailing space/tab/CR/LF, trim trailing '/', fallback /home/root. */
+    const char* raw = getenv("HOME");
+    if(raw == NULL)
+        raw = "";
+    const char* start = raw;
+    while(*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n')
+        start++;
+    const char* end = raw + strlen(raw);
+    while(end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
+        end--;
+
+    size_t path_cap = FS_FULL_NAME_MAX + 32;
+    char* path = (char*)malloc(path_cap);
+    if(path == NULL)
+        return;
+    size_t hlen = (size_t)(end - start);
+    size_t prefix_cap = path_cap - 32;
+    int ok = 1;
+    if(hlen == 0) {
+        memcpy(path, "/home/root", 11);
+        hlen = 10;
+    }
+    else if(hlen <= prefix_cap) {
+        memmove(path, start, hlen);
+        path[hlen] = 0;
+        while(hlen > 1 && path[hlen - 1] == '/')
+            hlen--;
+        path[hlen] = 0;
+    }
+    else {
+        /* Overlong HOME cannot form a bounded policy path; skip custom user files while keeping defaults. */
+        ok = 0;
+    }
+    if(ok) {
+        const char* sep = (hlen == 1 && path[0] == '/') ? "" : "/";
+        size_t room = path_cap - hlen;
+        int n1 = snprintf(path + hlen, room, "%s.ai/ai.json", sep);
+        if(n1 > 0 && (size_t)n1 < room)
+            load_policy_deny_file(path, extra);
+        int n2 = snprintf(path + hlen, room, "%s.ai/policy.json", sep);
+        if(n2 > 0 && (size_t)n2 < room)
+            load_policy_deny_file(path, extra);
+    }
+    free(path);
+}
+
+static int in_deny_list(const char* head, const ExtraDenyList* extra) {
     static const char* const deny[] = {
         "reboot", "halt", "poweroff", "shutdown", "mkfs",
         "passwd", "su", "sudo", "mount", "umount", NULL
@@ -185,38 +683,23 @@ static int in_deny_list(const char* head) {
         if(strcmp(deny[i], head) == 0)
             return 1;
     }
+    if(extra != NULL) {
+        for(int i = 0; i < extra->count; i++) {
+            if(strcmp(extra->items[i], head) == 0)
+                return 1;
+        }
+    }
     return 0;
 }
 
-/* Same ';' splitter as ai_shell_run()'s execution loop below (tracks single
- * quotes, double quotes, and backslash escapes). */
+/* Byte-for-byte equivalent of shell.c find_unquoted_semicolon (also used by ai_shell_run):
+ * ONLY double quote toggles quoting; single quotes and backslashes do not protect ';'. */
 static char* find_unquoted_semi_bridge(char* cmd) {
-    bool in_single = false;
-    bool in_double = false;
-    bool escaped = false;
+    bool inQ = false;
     while(*cmd != 0) {
-        char c = *cmd;
-        if(escaped) {
-            escaped = false;
-            cmd++;
-            continue;
-        }
-        if(c == '\\' && !in_single) {
-            escaped = true;
-            cmd++;
-            continue;
-        }
-        if(c == '\'' && !in_double) {
-            in_single = !in_single;
-            cmd++;
-            continue;
-        }
-        if(c == '"' && !in_single) {
-            in_double = !in_double;
-            cmd++;
-            continue;
-        }
-        if(!in_single && !in_double && c == ';')
+        if(*cmd == '"')
+            inQ = !inQ;
+        else if(!inQ && *cmd == ';')
             return cmd;
         cmd++;
     }
@@ -280,7 +763,8 @@ static int is_blank_str(const char* s) {
     return 1;
 }
 
-static int guard_pipe_stage(char* stage, char* reason, size_t rsz) {
+static int guard_pipe_stage(char* stage, char* reason, size_t rsz,
+                            const ExtraDenyList* extra) {
     /* do_stage_cmd(): cut at first unquoted '>' or '<' (only '"' toggles inQ);
      * the remainder is only a redirection target, not command arguments. */
     bool inQ = false;
@@ -321,7 +805,7 @@ static int guard_pipe_stage(char* stage, char* reason, size_t rsz) {
         snprintf(reason, rsz, "Subcommand leading command name is empty; proposal rejected");
         return -1;
     }
-    if(in_deny_list(head) || strncmp(head, "mkfs.", 5) == 0) {
+    if(in_deny_list(head, extra) || strncmp(head, "mkfs.", 5) == 0) {
         snprintf(reason, rsz,
                  "Subcommand leading command %s matches the deny_commands safety guardrail; proposal rejected", head);
         return -1;
@@ -363,7 +847,8 @@ static int guard_pipe_stage(char* stage, char* reason, size_t rsz) {
     return 0;
 }
 
-static int guard_exec_segment(char* seg, char* reason, size_t rsz) {
+static int guard_exec_segment(char* seg, char* reason, size_t rsz,
+                              const ExtraDenyList* extra) {
     /* shell.c exec_segment(): skip leading ' '/'\t', skip empty or '#', strip
      * one '@', then check trailing '&' on that string (no second space skip). */
     while(*seg == ' ' || *seg == '\t')
@@ -384,7 +869,7 @@ static int guard_exec_segment(char* seg, char* reason, size_t rsz) {
         char* psep = find_unquoted_pipe_bridge(stage);
         if(psep != NULL)
             *psep = 0;
-        int rc = guard_pipe_stage(stage, reason, rsz);
+        int rc = guard_pipe_stage(stage, reason, rsz, extra);
         if(rc != 0)
             return rc;
         if(psep == NULL)
@@ -424,6 +909,13 @@ static int guard_proposal(const char* cmd, char* reason, size_t rsz) {
         snprintf(reason, rsz, "Command is empty; proposal rejected");
         return -1;
     }
+    /* Match Rust/ai.sh: reject C0 controls (except tab) and DEL to prevent terminal spoofing and byte-semantic shifts. */
+    for(const unsigned char* cp = (const unsigned char*)cmd; *cp != 0; cp++) {
+        if((*cp < 0x20 && *cp != '\t') || *cp == 0x7f) {
+            snprintf(reason, rsz, "Command contains disallowed control characters (only tab is permitted); proposal rejected");
+            return -1;
+        }
+    }
     size_t len = strlen(cmd);
     if(len > AI_GUARD_MAX_CMD) {
         snprintf(reason, rsz, "Command length %u exceeds the %d-byte limit",
@@ -443,23 +935,34 @@ static int guard_proposal(const char* cmd, char* reason, size_t rsz) {
         return -1;
     }
 
+    ExtraDenyList* extra = (ExtraDenyList*)calloc(1, sizeof(ExtraDenyList));
+    if(extra == NULL) {
+        snprintf(reason, rsz, "Cannot allocate custom deny list; failing closed, proposal rejected");
+        return -1;
+    }
+    load_extra_deny(extra);
+
     char buf[AI_GUARD_MAX_CMD + 1];
     memcpy(buf, cmd, len);
     buf[len] = 0;
 
+    int result = 0;
     char* seg = buf;
     while(1) {
         char* sep = find_unquoted_semi_bridge(seg);
         if(sep != NULL)
             *sep = 0;
-        int rc = guard_exec_segment(seg, reason, rsz);
-        if(rc != 0)
-            return rc;
+        int rc = guard_exec_segment(seg, reason, rsz, extra);
+        if(rc != 0) {
+            result = rc;
+            break;
+        }
         if(sep == NULL)
             break;
         seg = sep + 1;
     }
-    return 0;
+    policy_extra_free(extra);
+    return result;
 }
 
 static void write_json_escaped(int fd, const char* s, int* err) {
