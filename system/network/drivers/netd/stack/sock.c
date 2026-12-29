@@ -806,6 +806,30 @@ sock_get_rcvtimeo(int id, struct timeval *timeout)
     return 0;
 }
 
+/*
+ * SO_SNDTIMEO of a socket id, for the netd task layer. Mirrors
+ * sock_get_rcvtimeo(): returns 0 and fills *timeout when a non-zero send
+ * timeout is set.
+ */
+int
+sock_get_sndtimeo(int id, struct timeval *timeout)
+{
+    struct sock *s;
+
+    if (!timeout) {
+        return -1;
+    }
+    s = sock_get(id);
+    if (!s) {
+        return -1;
+    }
+    if (s->snd_timeout.tv_sec == 0 && s->snd_timeout.tv_usec == 0) {
+        return -1;
+    }
+    *timeout = s->snd_timeout;
+    return 0;
+}
+
 int
 sock_readable(int id)
 {

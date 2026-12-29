@@ -6,12 +6,16 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/errno.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/core.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/mstr.h>
 #include <ewoksys/wait.h>
+#ifdef __ewokos__
+#include <ewoksys/klog.h>
+#endif
 
 #include "shell.h"
 
@@ -763,8 +767,57 @@ static int is_blank_str(const char* s) {
     return 1;
 }
 
+/* EwokOS rm.c expand_long_option() accepts unambiguous prefixes of long options;
+ * "recursive" is the only long option starting with 'r', so any "--r..." prefix
+ * (optionally followed by "=...") enables recursive deletion. */
+static int rm_long_option_is_recursive(const char* tok) {
+    if(tok[0] != '-' || tok[1] != '-' || tok[2] == 0)
+        return 0;
+    const char* name = tok + 2;
+    size_t name_len = 0;
+    while(name[name_len] != 0 && name[name_len] != '=')
+        name_len++;
+    if(name_len == 0)
+        return 0;
+    const char* full = "recursive";
+    size_t full_len = strlen(full);
+    if(name_len > full_len)
+        return 0;
+    return strncmp(full, name, name_len) == 0;
+}
+
+/* True when an rm operand makes recursive deletion unsafe to approve statically:
+ * absolute/home path, "."/".." (including any ".." path segment), or a glob wildcard. */
+static int rm_target_is_broad(const char* t) {
+    if(t[0] == '/' || t[0] == '~')
+        return 1;
+    if(strcmp(t, ".") == 0)
+        return 1;
+    if(strchr(t, '*') != NULL || strchr(t, '?') != NULL ||
+       strchr(t, '[') != NULL || strchr(t, ']') != NULL ||
+       strchr(t, '$') != NULL || strchr(t, '`') != NULL ||
+       strchr(t, '(') != NULL || strchr(t, ')') != NULL)
+        return 1;
+    const char* p = t;
+    while(1) {
+        const char* slash = strchr(p, '/');
+        size_t seg_len = (slash == NULL) ? strlen(p) : (size_t)(slash - p);
+        if(seg_len == 2 && p[0] == '.' && p[1] == '.')
+            return 1;
+        if(slash == NULL)
+            break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int saw_cd;
+    int saw_recursive_rm;
+} GuardCrossState;
+
 static int guard_pipe_stage(char* stage, char* reason, size_t rsz,
-                            const ExtraDenyList* extra) {
+                            const ExtraDenyList* extra, GuardCrossState* state) {
     /* do_stage_cmd(): cut at first unquoted '>' or '<' (only '"' toggles inQ);
      * the remainder is only a redirection target, not command arguments. */
     bool inQ = false;
@@ -810,28 +863,36 @@ static int guard_pipe_stage(char* stage, char* reason, size_t rsz,
                  "Subcommand leading command %s matches the deny_commands safety guardrail; proposal rejected", head);
         return -1;
     }
+    if(strcmp(head, "cd") == 0 && state != NULL)
+        state->saw_cd = 1;
     if(strcmp(head, "rm") == 0) {
         int recursive = 0;
-        int slash_target = 0;
+        int broad_target = 0;
+        int after_double_dash = 0;
         for(int i = 1; i < nt; i++) {
             const char* t = tokens[i];
-            if(t[0] != '-')
+            if(!after_double_dash && strcmp(t, "--") == 0) {
+                after_double_dash = 1;
                 continue;
-            if(t[1] == '-') {
-                if(strcmp(t, "--recursive") == 0)
+            }
+            if(!after_double_dash && t[0] == '-' && t[1] == '-') {
+                if(rm_long_option_is_recursive(t))
                     recursive = 1;
+                continue;
             }
-            else if(strchr(t, 'r') != NULL || strchr(t, 'R') != NULL) {
-                recursive = 1;
+            if(!after_double_dash && t[0] == '-' && t[1] != 0) {
+                if(strchr(t, 'r') != NULL || strchr(t, 'R') != NULL)
+                    recursive = 1;
+                continue;
             }
+            if(rm_target_is_broad(t))
+                broad_target = 1;
         }
-        for(int i = 1; i < nt; i++) {
-            if(tokens[i][0] == '/')
-                slash_target = 1;
-        }
-        if(recursive && slash_target) {
+        if(recursive && state != NULL)
+            state->saw_recursive_rm = 1;
+        if(recursive && broad_target) {
             snprintf(reason, rsz,
-                     "rm recursive flag with an absolute-path / target triggers the safety guardrail; proposal rejected");
+                     "rm with a recursive flag and a broad target (absolute path, home, parent path, or wildcard) matched the safety guardrail; proposal rejected");
             return -1;
         }
     }
@@ -848,7 +909,7 @@ static int guard_pipe_stage(char* stage, char* reason, size_t rsz,
 }
 
 static int guard_exec_segment(char* seg, char* reason, size_t rsz,
-                              const ExtraDenyList* extra) {
+                              const ExtraDenyList* extra, GuardCrossState* state) {
     /* shell.c exec_segment(): skip leading ' '/'\t', skip empty or '#', strip
      * one '@', then check trailing '&' on that string (no second space skip). */
     while(*seg == ' ' || *seg == '\t')
@@ -869,7 +930,7 @@ static int guard_exec_segment(char* seg, char* reason, size_t rsz,
         char* psep = find_unquoted_pipe_bridge(stage);
         if(psep != NULL)
             *psep = 0;
-        int rc = guard_pipe_stage(stage, reason, rsz, extra);
+        int rc = guard_pipe_stage(stage, reason, rsz, extra, state);
         if(rc != 0)
             return rc;
         if(psep == NULL)
@@ -918,20 +979,20 @@ static int guard_proposal(const char* cmd, char* reason, size_t rsz) {
     }
     size_t len = strlen(cmd);
     if(len > AI_GUARD_MAX_CMD) {
-        snprintf(reason, rsz, "Command length %u exceeds the %d-byte limit",
+        snprintf(reason, rsz, "Command length %u exceeds the %d-byte limit; proposal rejected",
                  (unsigned)len, AI_GUARD_MAX_CMD);
         return -1;
     }
     if(strchr(cmd, '\n') != NULL || strchr(cmd, '\r') != NULL) {
-        snprintf(reason, rsz, "Command contains a newline; only single-line commands are allowed (separate multiple steps with ;)");
+        snprintf(reason, rsz, "Command contains a newline; only single-line commands are allowed (separate multiple steps with ;); proposal rejected");
         return -1;
     }
     if(strstr(cmd, "&&") != NULL) {
-        snprintf(reason, rsz, "Command contains &&; the EwokOS shell does not support &&, use ; to separate commands instead");
+        snprintf(reason, rsz, "Command contains &&; the EwokOS shell does not support &&, use ; to separate commands instead; proposal rejected");
         return -1;
     }
     if(has_unquoted_redirection_bridge(cmd)) {
-        snprintf(reason, rsz, "Command contains shell redirection (> or <); AI proposals must not redirect input/output until a strict target whitelist is implemented");
+        snprintf(reason, rsz, "Command contains shell redirection (> or <); AI proposals must not redirect input/output until a strict target whitelist is implemented; proposal rejected");
         return -1;
     }
 
@@ -947,12 +1008,13 @@ static int guard_proposal(const char* cmd, char* reason, size_t rsz) {
     buf[len] = 0;
 
     int result = 0;
+    GuardCrossState cross = {0, 0};
     char* seg = buf;
     while(1) {
         char* sep = find_unquoted_semi_bridge(seg);
         if(sep != NULL)
             *sep = 0;
-        int rc = guard_exec_segment(seg, reason, rsz, extra);
+        int rc = guard_exec_segment(seg, reason, rsz, extra, &cross);
         if(rc != 0) {
             result = rc;
             break;
@@ -961,8 +1023,44 @@ static int guard_proposal(const char* cmd, char* reason, size_t rsz) {
             break;
         seg = sep + 1;
     }
+    if(result == 0 && cross.saw_cd && cross.saw_recursive_rm) {
+        snprintf(reason, rsz,
+                 "recursive rm combined with cd in the same proposal matched the safety guardrail; proposal rejected");
+        result = -1;
+    }
     policy_extra_free(extra);
     return result;
+}
+
+/* Number of bytes in a valid UTF-8 sequence starting at s, or 0 when invalid.
+ * Rejects overlong forms, UTF-16 surrogates and > U+10FFFF, matching JSON's
+ * requirement that audit lines stay valid UTF-8. */
+static int utf8_seq_len(const unsigned char* s) {
+    unsigned char c = s[0];
+    if(c < 0x80)
+        return 1;
+    if(c >= 0xC2 && c <= 0xDF) {
+        return ((s[1] & 0xC0) == 0x80) ? 2 : 0;
+    }
+    if(c >= 0xE0 && c <= 0xEF) {
+        if((s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80)
+            return 0;
+        if(c == 0xE0 && s[1] < 0xA0)
+            return 0;
+        if(c == 0xED && s[1] >= 0xA0)
+            return 0;
+        return 3;
+    }
+    if(c >= 0xF0 && c <= 0xF4) {
+        if((s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80 || (s[3] & 0xC0) != 0x80)
+            return 0;
+        if(c == 0xF0 && s[1] < 0x90)
+            return 0;
+        if(c == 0xF4 && s[1] >= 0x90)
+            return 0;
+        return 4;
+    }
+    return 0;
 }
 
 static void write_json_escaped(int fd, const char* s, int* err) {
@@ -986,7 +1084,7 @@ static void write_json_escaped(int fd, const char* s, int* err) {
             put = esc;
             plen = 2;
         }
-        else if(c < 0x20) {
+        else if(c < 0x20 || c == 0x7f) {
             esc[0] = '\\';
             esc[1] = 'u';
             esc[2] = '0';
@@ -996,10 +1094,30 @@ static void write_json_escaped(int fd, const char* s, int* err) {
             put = esc;
             plen = 6;
         }
-        else {
+        else if(c < 0x80) {
             esc[0] = (char)c;
             put = esc;
             plen = 1;
+        }
+        else {
+            int slen = utf8_seq_len((const unsigned char*)(s - 1));
+            if(slen > 1) {
+                memcpy(esc, s - 1, (size_t)slen);
+                s += slen - 1;
+                put = esc;
+                plen = (size_t)slen;
+            }
+            else {
+                /* Invalid byte: escape its raw value so the audit line stays valid JSON/UTF-8. */
+                esc[0] = '\\';
+                esc[1] = 'u';
+                esc[2] = '0';
+                esc[3] = '0';
+                esc[4] = hex[(c >> 4) & 0xf];
+                esc[5] = hex[c & 0xf];
+                put = esc;
+                plen = 6;
+            }
         }
         if(n + plen > sizeof(out)) {
             if(write_all_bridge(fd, out, n) != 0)
@@ -1015,6 +1133,10 @@ static void write_json_escaped(int fd, const char* s, int* err) {
     }
 }
 
+static void bridge_audit_warn(const char* msg) {
+    (void)write_all_bridge(2, msg, strlen(msg));
+}
+
 static void bridge_audit(const char* cmd, int accepted, int exec_flag) {
     const char* home = getenv("HOME");
     if(home == NULL || home[0] == 0)
@@ -1022,16 +1144,41 @@ static void bridge_audit(const char* cmd, int accepted, int exec_flag) {
 
     char dir[FS_FULL_NAME_MAX];
     char path[FS_FULL_NAME_MAX + 32];
-    snprintf(dir, sizeof(dir), "%s/.ai", home);
-    snprintf(path, sizeof(path), "%s/audit.jsonl", dir);
+    int dn = snprintf(dir, sizeof(dir), "%s/.ai", home);
+    if(dn < 0 || (size_t)dn >= sizeof(dir)) {
+        bridge_audit_warn("ai bridge: warning: HOME path too long for audit.jsonl (audit failure ignored; execution unaffected)\n");
+        return;
+    }
+    int pn = snprintf(path, sizeof(path), "%s/audit.jsonl", dir);
+    if(pn < 0 || (size_t)pn >= sizeof(path)) {
+        bridge_audit_warn("ai bridge: warning: audit.jsonl path too long (audit failure ignored; execution unaffected)\n");
+        return;
+    }
 
+    struct stat st;
+    if(lstat(dir, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        bridge_audit_warn("ai bridge: warning: ~/.ai is not a real directory (symlink or file rejected; audit failure ignored)\n");
+        return;
+    }
     (void)mkdir(dir, 0700);
+    if(lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        bridge_audit_warn("ai bridge: warning: cannot create ~/.ai directory (audit failure ignored; execution unaffected)\n");
+        return;
+    }
     (void)chmod(dir, 0700);
 
+    if(lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        bridge_audit_warn("ai bridge: warning: audit.jsonl is a symlink or non-regular file (rejected; audit failure ignored)\n");
+        return;
+    }
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if(fd < 0) {
-        const char* warn = "ai bridge: warning: cannot open audit.jsonl (audit failure ignored; execution unaffected)\n";
-        (void)write_all_bridge(2, warn, strlen(warn));
+        bridge_audit_warn("ai bridge: warning: cannot open audit.jsonl (audit failure ignored; execution unaffected)\n");
+        return;
+    }
+    if(fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        bridge_audit_warn("ai bridge: warning: audit.jsonl is not a regular file (rejected; audit failure ignored)\n");
         return;
     }
     (void)fchmod(fd, 0600);
@@ -1041,7 +1188,12 @@ static void bridge_audit(const char* cmd, int accepted, int exec_flag) {
     int hn = snprintf(hdr, sizeof(hdr),
                       "{\"event\":\"shell_bridge\",\"exec\":%s,\"accepted\":%s,\"cmd\":\"",
                       exec_flag ? "true" : "false", accepted ? "true" : "false");
-    if(hn > 0 && write_all_bridge(fd, hdr, (size_t)hn) != 0)
+    if(hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        close(fd);
+        bridge_audit_warn("ai bridge: warning: audit header format failure (audit failure ignored)\n");
+        return;
+    }
+    if(write_all_bridge(fd, hdr, (size_t)hn) != 0)
         err = 1;
 
     write_json_escaped(fd, cmd != NULL ? cmd : "", &err);
@@ -1053,7 +1205,10 @@ static void bridge_audit(const char* cmd, int accepted, int exec_flag) {
     }
     char tail[64];
     int tn = snprintf(tail, sizeof(tail), "\",\"ts\":%llu}\n", (unsigned long long)ms);
-    if(tn > 0 && write_all_bridge(fd, tail, (size_t)tn) != 0)
+    if(tn <= 0 || (size_t)tn >= sizeof(tail)) {
+        err = 1;
+    }
+    else if(write_all_bridge(fd, tail, (size_t)tn) != 0)
         err = 1;
 
     close(fd);
@@ -1061,6 +1216,9 @@ static void bridge_audit(const char* cmd, int accepted, int exec_flag) {
         const char* warn = "ai bridge: warning: failed to write audit.jsonl (ignored)\n";
         (void)write_all_bridge(2, warn, strlen(warn));
     }
+#ifdef __ewokos__
+    klog("ai-bridge audit: exec=%d accepted=%d status=%s", exec_flag, accepted, err ? "write-failed" : "ok");
+#endif
 }
 
 static uint64_t bridge_now_ms(void) {
@@ -1070,6 +1228,31 @@ static uint64_t bridge_now_ms(void) {
             return 0;
     }
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+/* Reap the child within the shared deadline using WNOHANG polling so a child
+ * that stops exiting can never park the shell past the watchdog (P1-7).
+ * Returns 1 when reaped (raw wait status in *code_out; 0 means success),
+ * 0 when the deadline expired first. */
+static int wait_child_until(int pid, uint64_t deadline_ms, int* code_out) {
+    while(1) {
+        int status = 0;
+        pid_t r = waitpid((pid_t)pid, &status, WNOHANG);
+        if(r == (pid_t)pid) {
+            if(code_out != NULL)
+                *code_out = status;
+            return 1;
+        }
+        if(r < 0) {
+            /* ECHILD: already reaped or gone; treat as failed so the shell falls back. */
+            if(code_out != NULL)
+                *code_out = -1;
+            return 1;
+        }
+        if(bridge_now_ms() >= deadline_ms)
+            return 0;
+        usleep(10000);
+    }
 }
 
 static int ai_shell_run(const char* input) {
@@ -1117,58 +1300,100 @@ static int ai_shell_run(const char* input) {
     }
 
     close(in_pipe[0]);
+    in_pipe[0] = -1;
     close(out_pipe[1]);
+    out_pipe[1] = -1;
 
-    (void)write_all_bridge(in_pipe[1], input, strlen(input));
-    close(in_pipe[1]);
-
-    /* Non-blocking drain with a monotonic total-deadline watchdog so a hung
-     * /bin/ai cannot park the shell forever on read() or ewok_waitpid(). */
-    int fl = fcntl(out_pipe[0], F_GETFL);
-    if(fl >= 0)
-        (void)fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
-
+    /* One monotonic total-deadline watchdog covers stdin write, stdout drain and
+     * child reaping so a hung /bin/ai cannot park the shell in write(), read() or
+     * waitpid() (P1-7). */
     uint64_t deadline_ms = bridge_now_ms() + ai_bridge_timeout_ms;
-    size_t cap = AI_BRIDGE_MAX_OUT;
-    char* out = (char*)malloc(cap + 1);
-    size_t got = 0;
+    int in_fl = fcntl(in_pipe[1], F_GETFL);
+    if(in_fl >= 0)
+        (void)fcntl(in_pipe[1], F_SETFL, in_fl | O_NONBLOCK);
+    int out_fl = fcntl(out_pipe[0], F_GETFL);
+    if(out_fl >= 0)
+        (void)fcntl(out_pipe[0], F_SETFL, out_fl | O_NONBLOCK);
+
     int timed_out = 0;
-    while(1) {
-        char drain[1024];
-        void* dst = NULL;
-        size_t want = 0;
-        if(out != NULL) {
-            if(got >= cap)
-                break;
-            dst = out + got;
-            want = cap - got;
-        }
-        else {
-            dst = drain;
-            want = sizeof(drain);
-        }
+    size_t in_len = strlen(input);
+    size_t in_off = 0;
+    while(in_off < in_len) {
         if(bridge_now_ms() >= deadline_ms) {
             timed_out = 1;
             break;
         }
-        ssize_t n = read(out_pipe[0], dst, want);
-        if(n > 0) {
-            if(out != NULL)
-                got += (size_t)n;
+        ssize_t wr = write(in_pipe[1], input + in_off, in_len - in_off);
+        if(wr > 0) {
+            in_off += (size_t)wr;
             continue;
         }
-        if(n == 0)
-            break;
-        if(errno == EINTR || errno == EAGAIN) {
+        if(wr < 0 && (errno == EAGAIN || errno == EINTR)) {
             usleep(10000);
             continue;
         }
+        if(wr < 0 && errno == EPIPE)
+            break; /* child closed stdin: keep draining its output/status */
         break;
     }
+    close(in_pipe[1]);
+    in_pipe[1] = -1;
+
+    size_t cap = AI_BRIDGE_MAX_OUT;
+    char* out = (char*)malloc(cap + 1);
+    size_t got = 0;
+    if(!timed_out) {
+        while(1) {
+            char drain[1024];
+            void* dst = NULL;
+            size_t want = 0;
+            if(out != NULL) {
+                if(got >= cap)
+                    break;
+                dst = out + got;
+                want = cap - got;
+            }
+            else {
+                dst = drain;
+                want = sizeof(drain);
+            }
+            if(bridge_now_ms() >= deadline_ms) {
+                timed_out = 1;
+                break;
+            }
+            ssize_t n = read(out_pipe[0], dst, want);
+            if(n > 0) {
+                if(out != NULL)
+                    got += (size_t)n;
+                continue;
+            }
+            if(n == 0)
+                break;
+            if(errno == EINTR || errno == EAGAIN) {
+                usleep(10000);
+                continue;
+            }
+            break;
+        }
+    }
     close(out_pipe[0]);
+    out_pipe[0] = -1;
+
+    int wait_status = 0;
+    if(!timed_out) {
+        /* Even after stdout EOF or hitting the output cap, wait only until the
+         * shared deadline; a child that closed stdout and hangs is killed below. */
+        if(!wait_child_until(pid, deadline_ms, &wait_status))
+            timed_out = 1;
+    }
     if(timed_out) {
         (void)kill(pid, SIGKILL);
-        (void)ewok_waitpid(pid);
+        uint64_t reap_deadline = bridge_now_ms() + 2000ULL;
+        while(!wait_child_until(pid, reap_deadline, &wait_status)) {
+            (void)kill(pid, SIGKILL);
+            if(bridge_now_ms() >= reap_deadline)
+                break;
+        }
         free(out);
         bridge_out("ai bridge: AI response timed out; child process terminated and falling back to the original shell\n");
         bridge_audit(input, 0, 0);
@@ -1177,7 +1402,7 @@ static int ai_shell_run(const char* input) {
     if(out != NULL)
         out[got] = 0;
 
-    int code = ewok_waitpid(pid);
+    int code = wait_status;
     if(code != 0 || out == NULL) {
         free(out);
         return 0;
@@ -1259,9 +1484,12 @@ static int ai_shell_run(const char* input) {
     str_t* confirm = str_new("");
     int gr = (confirm != NULL) ? cmd_gets(0, confirm) : -1;
     const char* cp = (confirm != NULL) ? confirm->cstr : "";
-    while(*cp == ' ' || *cp == '\t')
+    while(*cp == ' ' || *cp == '\t' || *cp == '\r' || *cp == '\n')
         cp++;
-    int accepted = (gr == 0 && (cp[0] == 'y' || cp[0] == 'Y')) ? 1 : 0;
+    const char* cend = cp;
+    while(*cend != 0 && *cend != ' ' && *cend != '\t' && *cend != '\r' && *cend != '\n')
+        cend++;
+    int accepted = (gr == 0 && (cend - cp) == 1 && (cp[0] == 'y' || cp[0] == 'Y')) ? 1 : 0;
     if(confirm != NULL)
         str_free(confirm);
 

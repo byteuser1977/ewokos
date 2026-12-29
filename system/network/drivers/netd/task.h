@@ -30,6 +30,7 @@
  *  - fin_sock:  the detached socket id the deferred teardown must close.
  *  - rcv_*:     SO_RCVTIMEO bookkeeping for blocking recv()/recvfrom()
  *               (see task_timeout_check() in task.c).
+ *  - snd_*:     SO_SNDTIMEO bookkeeping for blocking send()/write().
  *
  * Lock order: stack mutex -> task_list_lock -> task->lock -> wakeup queue.
  */
@@ -47,6 +48,9 @@ typedef struct net_task {
     bool rcv_deadline_set;      /* armed SO_RCVTIMEO deadline */
     bool rcv_timeout_pending;   /* expired deadline latched for the retried recv */
     struct timeval rcv_deadline;
+    bool snd_deadline_set;      /* armed SO_SNDTIMEO deadline */
+    bool snd_timeout_pending;   /* expired deadline latched for the retried send */
+    struct timeval snd_deadline;
     pthread_mutex_t lock;
     struct net_task* next;
     struct net_task* prev;

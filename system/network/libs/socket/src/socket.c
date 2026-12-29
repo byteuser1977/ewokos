@@ -601,8 +601,25 @@ static char* hostent_aliases[2];
 static struct in_addr hostent_addr;
 static char* hostent_addr_list[2];
 
-// Resolve a hostname through the specified DNS server.
-static int dns_resolve(const char* domain, struct in_addr* addr, const char* dns_server_ipv4) {
+static volatile int dns_timeout_total_ms = 3000;
+
+void dns_set_timeout_ms(int timeout_ms) {
+    if (timeout_ms <= 0)
+        dns_timeout_total_ms = 3000;
+    else if (timeout_ms > 60000)
+        dns_timeout_total_ms = 60000;
+    else
+        dns_timeout_total_ms = timeout_ms;
+}
+
+static long dns_now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+// Resolve a hostname through the specified DNS server, bounded by timeout_ms.
+static int dns_resolve(const char* domain, struct in_addr* addr, const char* dns_server_ipv4, int timeout_ms) {
     int sockfd;
     struct sockaddr_in server_addr, from_addr;
     socklen_t from_len;
@@ -619,9 +636,12 @@ static int dns_resolve(const char* domain, struct in_addr* addr, const char* dns
         return -1;
     }
 
+    long deadline_ms = dns_now_ms() + (timeout_ms > 0 ? timeout_ms : 1);
     struct timeval timeout;
-    timeout.tv_sec = 3; // 3-second timeout
-    timeout.tv_usec = 0;
+    timeout.tv_sec = (timeout_ms > 0 ? timeout_ms : 1) / 1000;
+    timeout.tv_usec = ((timeout_ms > 0 ? timeout_ms : 1) % 1000) * 1000;
+    if (timeout.tv_sec == 0 && timeout.tv_usec == 0)
+        timeout.tv_usec = 1000;
     if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
         close(sockfd);
         return -1;
@@ -672,6 +692,15 @@ static int dns_resolve(const char* domain, struct in_addr* addr, const char* dns
     len = ptr - buf;
 
     for (attempt = 0; attempt < 3; ++attempt) {
+        long remaining = deadline_ms - dns_now_ms();
+        if (remaining <= 0)
+            break;
+        struct timeval rem_tv;
+        rem_tv.tv_sec = remaining / 1000;
+        rem_tv.tv_usec = (remaining % 1000) * 1000;
+        if (rem_tv.tv_sec == 0 && rem_tv.tv_usec == 0)
+            rem_tv.tv_usec = 1000;
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &rem_tv, sizeof(rem_tv));
         // Send the query.
         if (sendto(sockfd, buf, len, 0, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
             if (errno == EINTR || errno == EAGAIN) {
@@ -919,9 +948,16 @@ struct hostent *gethostbyname(const char *name){
             "223.5.5.5", //ali-cloud
             "8.8.8.8" //google
         };
+    int dns_budget_ms = dns_timeout_total_ms;
+    if (dns_budget_ms <= 0)
+        dns_budget_ms = 3000;
+    long dns_start_ms = dns_now_ms();
 
     for(int i=0; i<num; i++) {
-        if (dns_resolve(name, &hostent_addr, dns_servers[i]) == 0) {
+        long dns_remaining = (long)dns_budget_ms - (dns_now_ms() - dns_start_ms);
+        if (dns_remaining <= 0)
+            break;
+        if (dns_resolve(name, &hostent_addr, dns_servers[i], (int)dns_remaining) == 0) {
             strncpy(hostent_name_buf, name, sizeof(hostent_name_buf));
             hostent_name_buf[sizeof(hostent_name_buf) - 1] = '\0';
             hostent_name = hostent_name_buf;

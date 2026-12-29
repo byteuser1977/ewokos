@@ -66,23 +66,29 @@ int32_t find_exec(char* cmd, char* fname, char* full_cmd) {
     at = i;
     //if cmd file is fullpath.
     if(cmd[0] == '/') {
-        strcpy(fname, cmd);
-        if(vfs_get_by_name(fname, &info) == 0 &&
+        int fn = snprintf(fname, FS_FULL_NAME_MAX, "%s", cmd);
+        if(fn > 0 && fn < FS_FULL_NAME_MAX &&
+                vfs_get_by_name(fname, &info) == 0 &&
                 FS_IS_TYPE(info.type, FS_TYPE_FILE)) {
             cmd[at] = c;
-            strcpy(full_cmd, cmd);
-            return 0;
+            int fl = snprintf(full_cmd, FS_FULL_NAME_MAX, "%s", cmd);
+            if(fl > 0 && fl < FS_FULL_NAME_MAX)
+                return 0;
         }
     }
     else if(cmd[0] == '.' && cmd[1] == '/') { //current path
         char cwd[FS_FULL_NAME_MAX+1];
         const char* path = getcwd(cwd, FS_FULL_NAME_MAX);
-        snprintf(fname, FS_FULL_NAME_MAX-1, "%s/%s", path, cmd+2);
-        if(vfs_get_by_name(fname, &info) == 0 &&
+        if(path == NULL)
+            path = "";
+        int fn = snprintf(fname, FS_FULL_NAME_MAX, "%s/%s", path, cmd+2);
+        if(fn > 0 && fn < FS_FULL_NAME_MAX &&
+                vfs_get_by_name(fname, &info) == 0 &&
                 FS_IS_TYPE(info.type, FS_TYPE_FILE)) {
             cmd[at] = c;
-            snprintf(full_cmd, FS_FULL_NAME_MAX-1, "%s/%s", path, cmd+2);
-            return 0;
+            int fl = snprintf(full_cmd, FS_FULL_NAME_MAX, "%s/%s", path, cmd+2);
+            if(fl > 0 && fl < FS_FULL_NAME_MAX)
+                return 0;
         }
     }
     //search executable file in PATH dirs.
@@ -93,15 +99,19 @@ int32_t find_exec(char* cmd, char* fname, char* full_cmd) {
     i = 0;
     while(1) {
         if(paths[i] == 0 || paths[i] == ':') {
-            strncpy(path, paths, i);
-            path[i] = 0;
-            if(path[0] != 0) {
-                snprintf(fname, FS_FULL_NAME_MAX-1, "%s/%s", path, cmd);
-                if(vfs_get_by_name(fname, &info) == 0 &&
-                        FS_IS_TYPE(info.type, FS_TYPE_FILE)) {
-                    cmd[at] = c;
-                    snprintf(full_cmd, FS_FULL_NAME_MAX-1, "%s/%s", path, cmd);
-                    return 0;
+            if(i < (int32_t)sizeof(path) - 1) {
+                memcpy(path, paths, (size_t)i);
+                path[i] = 0;
+                if(path[0] != 0) {
+                    int fn = snprintf(fname, FS_FULL_NAME_MAX, "%s/%s", path, cmd);
+                    if(fn > 0 && fn < FS_FULL_NAME_MAX &&
+                            vfs_get_by_name(fname, &info) == 0 &&
+                            FS_IS_TYPE(info.type, FS_TYPE_FILE)) {
+                        cmd[at] = c;
+                        int fl = snprintf(full_cmd, FS_FULL_NAME_MAX, "%s/%s", path, cmd);
+                        if(fl > 0 && fl < FS_FULL_NAME_MAX)
+                            return 0;
+                    }
                 }
             }
             if(paths[i] == 0)

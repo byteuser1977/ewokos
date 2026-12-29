@@ -39,6 +39,7 @@ extern int sock_poll_readable(int id);
 extern int sock_poll_writable(int id);
 extern int sock_connect_pending(int id);
 extern int sock_get_rcvtimeo(int sock, struct timeval *timeout);
+extern int sock_get_sndtimeo(int sock, struct timeval *timeout);
 extern int sock_id_from_tcp_desc(int tcp_desc);
 extern int sock_id_from_udp_desc(int udp_desc);
 extern void sock_init_maps(void);
@@ -372,6 +373,8 @@ static void task_bind_sock(net_task_t *task, int sock) {
     task->is_listener = false;
     task->rcv_deadline_set = false;
     task->rcv_timeout_pending = false;
+    task->snd_deadline_set = false;
+    task->snd_timeout_pending = false;
     if (sock >= 0 && sock < SOCKS_MAX)
         sock_to_task[sock] = task;
     pthread_mutex_unlock(&task->lock);
@@ -392,6 +395,7 @@ static int task_detach_sock(net_task_t *task) {
     task->sock = -1;
     task->is_listener = false;
     task->rcv_deadline_set = false;
+    task->snd_deadline_set = false;
     if (sock >= 0 && sock < SOCKS_MAX && sock_to_task[sock] == task)
         sock_to_task[sock] = NULL;
     pthread_mutex_unlock(&task->lock);
@@ -464,6 +468,47 @@ static void task_recv_done(net_task_t *task) {
     pthread_mutex_lock(&task->lock);
     task->rcv_deadline_set = false;
     task->rcv_timeout_pending = false;
+    pthread_mutex_unlock(&task->lock);
+}
+
+/*
+ * SO_SNDTIMEO handling for blocking send()/write(). Same latch protocol as
+ * task_recv_should_timeout(): on a full send window the retried send consumes
+ * snd_timeout_pending and fails with ETIMEDOUT, while task_timeout_check()
+ * sweeps armed deadlines and raises a WR edge via task_poll_events().
+ */
+static bool task_send_should_timeout(net_task_t *task, int sock) {
+    struct timeval timeout;
+    bool expire = false;
+    bool has_timeout = (sock >= 0 && sock_get_sndtimeo(sock, &timeout) == 0);
+
+    pthread_mutex_lock(&task->lock);
+    if (task->snd_timeout_pending) {
+        task->snd_timeout_pending = false;
+        task->snd_deadline_set = false;
+        expire = true;
+    } else if (task->snd_deadline_set && task_deadline_expired(&task->snd_deadline)) {
+        task->snd_deadline_set = false;
+        expire = true;
+    } else if (has_timeout && !task->snd_deadline_set) {
+        task_now(&task->snd_deadline);
+        task->snd_deadline.tv_sec += timeout.tv_sec;
+        task->snd_deadline.tv_usec += timeout.tv_usec;
+        if (task->snd_deadline.tv_usec >= 1000000) {
+            task->snd_deadline.tv_sec += task->snd_deadline.tv_usec / 1000000;
+            task->snd_deadline.tv_usec %= 1000000;
+        }
+        task->snd_deadline_set = true;
+    }
+    pthread_mutex_unlock(&task->lock);
+    return expire;
+}
+
+/* A send completed (progress or hard error): disarm. */
+static void task_send_done(net_task_t *task) {
+    pthread_mutex_lock(&task->lock);
+    task->snd_deadline_set = false;
+    task->snd_timeout_pending = false;
     pthread_mutex_unlock(&task->lock);
 }
 
@@ -597,6 +642,11 @@ int task_cntl(uint32_t node, int from_pid, int cmd, proto_t *in, proto_t *out) {
             if (ret < 0 && sock_errno == 0)
                 sock_errno = EAGAIN;
             if (ret < 0 && (sock_errno == EAGAIN || sock_errno == EINTR)) {
+                if (task_send_should_timeout(task, sock)) {
+                    ret = -1;
+                    sock_errno = ETIMEDOUT;
+                    break;
+                }
                 /* Send window full: the ACK-driven WR wakeup re-arms us.
                  * Lost-wakeup guard, same as task_write(): the window may have
                  * reopened while we sat inside sock_send(), after the ACK
@@ -608,6 +658,7 @@ int task_cntl(uint32_t node, int from_pid, int cmd, proto_t *in, proto_t *out) {
                 res = VFS_ERR_RETRY;
                 break;
             }
+            task_send_done(task);
         } else {
             /* Nothing to send: report 0 bytes written, not a phantom -1
              * that the client would treat as EAGAIN and retry forever. */
@@ -896,6 +947,13 @@ int task_write(uint32_t node, const char* buf, int size) {
         ret = sock_send(sock, buf, size);
         saved_errno = errno;
         if (ret < 0 && (saved_errno == 0 || saved_errno == EAGAIN || saved_errno == EINTR)) {
+            if (task_send_should_timeout(task, sock)) {
+                ret = -1;
+                saved_errno = ETIMEDOUT;
+                task_end_op(task);
+                errno = saved_errno;
+                return ret;
+            }
             /* Send window full: the ACK-driven WR wakeup re-arms. Partial
              * writes return the accepted byte count; libc loops on it. */
             ret = VFS_ERR_RETRY;
@@ -914,6 +972,8 @@ int task_write(uint32_t node, const char* buf, int size) {
              */
             if (sock_writable(sock))
                 task_queue_vfs_wakeup(node, VFS_EVT_WR);
+        } else {
+            task_send_done(task);
         }
         /*
          * Burst boundary: push any coalesced tap frames out now instead of
@@ -947,6 +1007,7 @@ uint32_t task_poll_events(uint32_t node) {
     uint32_t events = 0;
     int sock;
     bool timeout_rd;
+    bool timeout_wr;
 
     net_task_t *task = task_find_live_by_node(node);
     if (task == NULL)
@@ -960,6 +1021,7 @@ uint32_t task_poll_events(uint32_t node) {
     /* A latched SO_RCVTIMEO expiry must surface as an RD edge: the retried
      * recv consumes it and completes with ETIMEDOUT. */
     timeout_rd = task->rcv_timeout_pending;
+    timeout_wr = task->snd_timeout_pending;
     pthread_mutex_unlock(&task->lock);
 
     if (sock < 0) {
@@ -983,7 +1045,7 @@ uint32_t task_poll_events(uint32_t node) {
          * blocked connect() retry loop. Suppress WR until the handshake
          * resolves (the stack raises a WR edge on establishment).
          */
-        if (sock_poll_writable(sock) > 0 && !sock_connect_pending(sock))
+        if (timeout_wr || (sock_poll_writable(sock) > 0 && !sock_connect_pending(sock)))
             events |= VFS_EVT_WR;
     }
 
@@ -1003,18 +1065,27 @@ void task_timeout_check(void) {
     pthread_mutex_lock(&task_list_lock);
     for (task = task_list; task != NULL; task = task->next) {
         uint32_t wake_node = 0;
+        uint32_t wake_events = 0;
         pthread_mutex_lock(&task->lock);
         if (!task->closing && task->rcv_deadline_set &&
                 task_deadline_expired(&task->rcv_deadline)) {
             task->rcv_deadline_set = false;
             task->rcv_timeout_pending = true;
             wake_node = (uint32_t)task->node;
+            wake_events |= VFS_EVT_RD;
+        }
+        if (!task->closing && task->snd_deadline_set &&
+                task_deadline_expired(&task->snd_deadline)) {
+            task->snd_deadline_set = false;
+            task->snd_timeout_pending = true;
+            wake_node = (uint32_t)task->node;
+            wake_events |= VFS_EVT_WR;
         }
         pthread_mutex_unlock(&task->lock);
         /* Deferred: the wakeup queue lock is a leaf, safe under the list
          * lock; the reverse IPC itself happens on the flusher thread. */
         if (wake_node > 0)
-            task_queue_vfs_wakeup(wake_node, VFS_EVT_RD);
+            task_queue_vfs_wakeup(wake_node, wake_events);
     }
     pthread_mutex_unlock(&task_list_lock);
 }
