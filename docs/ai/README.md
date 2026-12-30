@@ -6,7 +6,7 @@
 
 > **分支说明**：AI 支持相关代码当前位于 `projects/ai` 功能分支及其关联子模块（`projects`、`hardwares`、`projects/browser/libs/ewebview`）的 `projects/ai` 分支，子模块已 fork 到 `byteuser1977` 名下。请勿直接在主分支上提交自定义修改，后续特性开发与修复均在 `projects/ai` 分支开展。
 
----
+***
 
 ## 1. 项目概述
 
@@ -23,21 +23,21 @@ EwokOS AI 支持为 ARM64（树莓派 3B / 4B；3B 为首要验证目标，4B �
 
 > **重要安全限制（务必阅读）**：EwokOS 当前 libc 的 `getentropy` 为软件 PRNG（非密码学安全），且内核未提供硬件 TRNG/熵池接口。**在硬件熵源问题解决前，禁止在真实树莓派上使用真实 API key**；仅允许 `mock`、QEMU 或 Linux 宿主环境进行验证。
 
----
+***
 
 ## 2. 核心模块与相关文件
 
-| 模块/文件 | 说明 |
-|---|---|
-| `projects/ai/crates/ai-core/` | 共享核心（`no_std + alloc`）：配置、JSON、会话、工具与护栏、AgentLoop、OpenAI/Mock LLM 适配器、CLI 分发 |
-| `projects/ai/crates/ai-ewokos/` | EwokOS 平台适配：`EwokPlatform`、`EwokHttpClient`、全局分配器、panic handler、导出 C `main` |
-| `projects/ai/shim.c` | EwokOS C shim：文件/权限/目录/时间/熵封装与 tinyhttpsc 流式读取桥接 |
-| `projects/ai/crates/ai-linux/` | Linux 平台实现：`LinuxPlatform`、`LinuxHttpClient`（`ureq`，禁用重定向）、`main.rs` |
-| `projects/ai/linux/ai.sh` | Linux bash/zsh 集成脚本：未知命令触发 AI、确认后在当前 shell 执行、批准队列 |
-| `system/basic/bin/shell/ai_bridge.c` | EwokOS shell 桥接：自然语言路由、pipe/fork 调用 `/bin/ai`、C 侧二次护栏、确认交互与审计 |
-| `system/basic/bin/shell/{shell.c,shell.h,Makefile}` | 交互主循环钩子与 `find_exec`/`exec_segment` 导出 |
-| `hardwares/raspix/system/etc/basic/ai/` | 默认配置模板 `ai.json` 与 `policy.json`（安装到 rootfs `/etc/ai/`） |
-| `projects/browser/libs/ewebview/libtinyhttpsc/` | BearSSL/tinyhttpsc TLS 验证时间与熵源 fail-closed 补丁 |
+| 模块/文件                                               | 说明                                                                           |
+| --------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `projects/ai/crates/ai-core/`                       | 共享核心（`no_std + alloc`）：配置、JSON、会话、工具与护栏、AgentLoop、OpenAI/Mock LLM 适配器、CLI 分发 |
+| `projects/ai/crates/ai-ewokos/`                     | EwokOS 平台适配：`EwokPlatform`、`EwokHttpClient`、全局分配器、panic handler、导出 C `main`  |
+| `projects/ai/shim.c`                                | EwokOS C shim：文件/权限/目录/时间/熵封装与 tinyhttpsc 流式读取桥接                             |
+| `projects/ai/crates/ai-linux/`                      | Linux 平台实现：`LinuxPlatform`、`LinuxHttpClient`（`ureq`，禁用重定向）、`main.rs`         |
+| `projects/ai/linux/ai.sh`                           | Linux bash/zsh 集成脚本：未知命令触发 AI、确认后在当前 shell 执行、批准队列                           |
+| `system/basic/bin/shell/ai_bridge.c`                | EwokOS shell 桥接：自然语言路由、pipe/fork 调用 `/bin/ai`、C 侧二次护栏、确认交互与审计                |
+| `system/basic/bin/shell/{shell.c,shell.h,Makefile}` | 交互主循环钩子与 `find_exec`/`exec_segment` 导出                                       |
+| `hardwares/raspix/system/etc/basic/ai/`             | 默认配置模板 `ai.json` 与 `policy.json`（安装到 rootfs `/etc/ai/`）                      |
+| `projects/browser/libs/ewebview/libtinyhttpsc/`     | BearSSL/tinyhttpsc TLS 验证时间与熵源 fail-closed 补丁                                |
 
 数据流向简述：
 
@@ -53,7 +53,7 @@ EwokOS AI 支持为 ARM64（树莓派 3B / 4B；3B 为首要验证目标，4B �
        └─ 展示说明 -> 二次护栏 -> 询问 [y/N] -> 仅 y/Y 后执行
 ```
 
----
+***
 
 ## 3. 环境准备
 
@@ -95,7 +95,7 @@ git remote add upstream https://github.com/MisaZhu/ewokos.git
 git fetch upstream
 ```
 
----
+***
 
 ## 4. 编译构建
 
@@ -115,6 +115,7 @@ python3 ../../../tools/make_sdcard_img.py --verify-image ewokos_sdcard.img
 ```
 
 > **注意顺序**：
+>
 > - 必须在 `make x` 之后再执行 `make projs ai`，且**不要在 `make projs ai` 后再次执行 `make x`**（会破坏最终合并结果）。
 > - 仅修改 `projects/ai` 交叉代码时，可执行 `make projs ai && make sd`。
 > - 修改 shell 桥接（`system/basic/bin/shell/*`）或默认配置（`hardwares/raspix/system/etc/basic/ai/*`）后，应执行完整的 `make x` → `make projs ai` → `make sd`。
@@ -123,14 +124,14 @@ python3 ../../../tools/make_sdcard_img.py --verify-image ewokos_sdcard.img
 
 主要产物：
 
-| 产物 | 位置 | 说明 |
-|---|---|---|
-| 根文件系统镜像 | `hardwares/raspix/system/root_aarch64.img` | ext3（可通过 `FS=ext2` 调整），写入 SD 卡 rootfs 分区 |
-| 完整整卡镜像 | `hardwares/raspix/system/ewokos_sdcard.img` | MBR + FAT32 bootfs + ext3 rootfs，可直接烧录 SD 卡；由 `make sdcard` 或 `tools/make_sdcard_img.py` 生成，可用 `--verify-image` 校验 |
-| 内核镜像 | `hardwares/raspix/kernel/kernel8.img` | 写入 SD 卡 bootfs 分区 |
-| AI 可执行程序 | `hardwares/raspix/system/build_aarch64/bin/ai`（及镜像内 `/bin/ai`） | 静态 aarch64 ELF |
-| Shell 可执行程序 | `hardwares/raspix/system/build_aarch64/bin/shell`（及镜像内 `/bin/shell`） | 含 `ai_shell_try_handle` 钩子 |
-| AI 默认配置 | `hardwares/raspix/system/etc/basic/ai/{ai.json,policy.json}` | 构建时复制到镜像 `/etc/ai/` |
+| 产物          | 位置                                                                   | 说明                                                                                                                 |
+| ----------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| 根文件系统镜像     | `hardwares/raspix/system/root_aarch64.img`                           | ext3（可通过 `FS=ext2` 调整），写入 SD 卡 rootfs 分区                                                                           |
+| 完整整卡镜像      | `hardwares/raspix/system/ewokos_sdcard.img`                          | MBR + FAT32 bootfs + ext3 rootfs，可直接烧录 SD 卡；由 `make sdcard` 或 `tools/make_sdcard_img.py` 生成，可用 `--verify-image` 校验 |
+| 内核镜像        | `hardwares/raspix/kernel/kernel8.img`                                | 写入 SD 卡 bootfs 分区                                                                                                  |
+| AI 可执行程序    | `hardwares/raspix/system/build_aarch64/bin/ai`（及镜像内 `/bin/ai`）       | 静态 aarch64 ELF                                                                                                     |
+| Shell 可执行程序 | `hardwares/raspix/system/build_aarch64/bin/shell`（及镜像内 `/bin/shell`） | 含 `ai_shell_try_handle` 钩子                                                                                         |
+| AI 默认配置     | `hardwares/raspix/system/etc/basic/ai/{ai.json,policy.json}`         | 构建时复制到镜像 `/etc/ai/`                                                                                                |
 
 ### 4.2 单独编译/测试 `projects/ai`
 
@@ -174,7 +175,7 @@ qemu-system-aarch64 -M raspi3b -kernel kernel8.img \
 
 登录账号：`root` / `root`。串口输入建议分块慢发，避免单次 >100B 高速灌入导致丢字节。
 
----
+***
 
 ## 5. 安装部署
 
@@ -207,6 +208,7 @@ python3 tools/make_sdcard_img.py --verify-image /mnt/d/ewokos_firmware/ewokos_sd
 ```
 
 写卡方式（任选其一）：
+
 - Windows：使用 Rufus / balenaEtcher 将整卡镜像写入 SD 卡；
 - Linux：`lsblk` 确认设备号后执行 `sudo dd if=ewokos_sdcard_vN.img of=/dev/sdX bs=4M status=progress conv=fsync`。
 
@@ -239,6 +241,7 @@ sudo umount /mnt/boot
 > 单独编译应用/驱动不会自动更新 `root_aarch64.img`，烧录前必须重新执行 `make sd`；确认镜像时间戳晚于新编译产物。
 
 烧录完成后：
+
 - 串口调试：接 USB-TTL（115200 8N1）观察启动日志并登录（默认账号 `root`/`root`，以设备本地配置为准）；
 - 远程登录：设备启用网络与 `sshd` 后可用 `ssh root@<device-ip>` 登录；登录 shell 支持 AI 自动路由（见 §6.3）。
 
@@ -365,7 +368,7 @@ export EWOK_AI_BIN=ai         # 指定 ai 可执行文件路径
 
 重新打开 bash/zsh 后，直接输入自然语言即可触发 AI；确认后命令在当前 shell 中执行（`cd`/`export` 等内建命令对父 shell 生效）。
 
----
+***
 
 ## 6. 运行与配置说明
 
@@ -382,17 +385,18 @@ ai config
 provider P: deepseek | openai | mock; session ID: [A-Za-z0-9_-]{1,64}
 ```
 
-| 命令 | 说明 | 退出码 |
-|---|---|---|
-| `ai ask ...` | 单轮提问；`--mode shell` 时 stdout 末行输出 `@@EWOK_AI_CMD@@<单行命令>`（无提议则无标记行）；无 `[prompt]` 时从 stdin 读到 EOF（上限 1 MiB）；`--provider` 覆盖配置 | 0 成功；2 参数/配置/密钥/会话/JSON/IO/护栏错误；3 网络/TLS/超时/API/HTTP 错误 |
-| `ai chat ...` | 多轮 REPL，逐行读 stdin；`exit`/`quit` 或 EOF 退出；有提议时额外输出 `proposed command: <cmd>` | 同上 |
-| `ai session list` | 列出 `$HOME/.ai/sessions/*.jsonl` 摘要：`<id>\tevents=<n>\tlast_ts=<ms>\t<首条用户消息摘要>`；目录不存在返回 0 | 0 |
-| `ai session show <ID>` | 展示会话事件（`session:`、`user`、`assistant`、`tool_call`、`tool`） | 非法 ID/不存在 2 |
-| `ai model [show]` | 显示当前模型配置（`provider`、`base_url`、`model`、`api_key_source`），不显示 key 明文 | 0 |
-| `ai model set ...` | 更新 `$HOME/.ai/ai.json`（保留其他字段）；`--api-key-stdin` 从 stdin 读入密钥并关闭回显写入 key 文件（默认 `$HOME/.ai/key`，0600）；命令行 `--api-key KEY` 已禁用；`--url` 必须 HTTPS；至少提供一项；不打印 key | 0/2 |
-| `ai config` | 输出公开配置 JSON（不含 key 明文，仅含 `api_key_source`）；配置警告写 stderr 并返回 0 | 0 |
+| 命令                     | 说明                                                                                                                                                           | 退出码                                                     |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
+| `ai ask ...`           | 单轮提问；`--mode shell` 时 stdout 末行输出 `@@EWOK_AI_CMD@@<单行命令>`（无提议则无标记行）；无 `[prompt]` 时从 stdin 读到 EOF（上限 1 MiB）；`--provider` 覆盖配置                                 | 0 成功；2 参数/配置/密钥/会话/JSON/IO/护栏错误；3 网络/TLS/超时/API/HTTP 错误 |
+| `ai chat ...`          | 多轮 REPL，逐行读 stdin；`exit`/`quit` 或 EOF 退出；有提议时额外输出 `proposed command: <cmd>`                                                                                  | 同上                                                      |
+| `ai session list`      | 列出 `$HOME/.ai/sessions/*.jsonl` 摘要：`<id>\tevents=<n>\tlast_ts=<ms>\t<首条用户消息摘要>`；目录不存在返回 0                                                                    | 0                                                       |
+| `ai session show <ID>` | 展示会话事件（`session:`、`user`、`assistant`、`tool_call`、`tool`）                                                                                                     | 非法 ID/不存在 2                                             |
+| `ai model [show]`      | 显示当前模型配置（`provider`、`base_url`、`model`、`api_key_source`），不显示 key 明文                                                                                          | 0                                                       |
+| `ai model set ...`     | 更新 `$HOME/.ai/ai.json`（保留其他字段）；`--api-key-stdin` 从 stdin 读入密钥并关闭回显写入 key 文件（默认 `$HOME/.ai/key`，0600）；命令行 `--api-key KEY` 已禁用；`--url` 必须 HTTPS；至少提供一项；不打印 key | 0/2                                                     |
+| `ai config`            | 输出公开配置 JSON（不含 key 明文，仅含 `api_key_source`）；配置警告写 stderr 并返回 0                                                                                                | 0                                                       |
 
 其它规则：
+
 - `--provider P`：`deepseek`、`openai` 或 `mock`；`--session ID`：仅允许 `[A-Za-z0-9_-]`，长度 1–64；
 - 启动就绪检查：执行 `ai ask` / `ai chat` 前若未配置默认模型或模型不可运行（非 mock 时缺少有效 HTTPS `base_url`、模型名或可读 API key），交互式终端会启动模型配置向导（依次输入 Base URL、Model、API Key，回车使用默认值，保存到 `$HOME/.ai/ai.json` 与 `$HOME/.ai/key`）；非交互管道环境直接返回退出码 2 并提示使用 `ai model set`，不会阻塞读取 stdin；
 - 思维链与工具进度（写 stderr，不污染 stdout 答案/标记行）：`--thinking`/`--thinking-full`/`--no-thinking` 或环境变量 `EWOK_AI_THINKING=1|0|full|auto`（默认 `auto`，仅 stderr 为 TTY 时开启）；DeepSeek `deepseek-chat` 为非思考模型（不返回 `reasoning_content`），可切到 `deepseek-reasoner` 查看推理；输出统一对 API key 脱敏。
@@ -476,36 +480,36 @@ ai config
 
 #### 配置字段参考
 
-| 配置项 | 默认值 | 说明 |
-|---|---|---|
-| `provider` | `deepseek` | 模型提供方：`deepseek` / `openai` / `mock` |
-| `base_url` | `https://api.deepseek.com/v1` | API 地址，必须 `https://` |
-| `model` | `deepseek-chat` | 模型名；可换 `deepseek-reasoner` 查看思维链 |
-| `api_key_file` | `$HOME/.ai/key` | API key 文件（0600，拒绝符号链接） |
-| `timeout_ms` | `30000` | 单次 HTTP 请求超时（毫秒） |
-| `max_tokens` | `512` | 回复 token 上限 |
-| `temperature` | `0` | 采样温度 |
-| `max_steps` | `4` | AgentLoop 单轮最多模型调用步数；只读工具循环耗尽时以 `Reached the maximum step limit` 结束 |
-| `session_dir` | `$HOME/.ai/sessions` | 会话 JSONL 目录（自动加入只读拒绝路径） |
-| `allowed_roots` | `["$HOME", "/tmp"]` | 只读工具可访问根目录 |
-| `deny_read_paths` | 见上 | 只读拒绝路径（并集，优先于 allowed_roots） |
-| `deny_commands` | 见上 | 禁止提议/执行的命令（各层并集，C 侧与 Rust 侧均校验） |
-| `disabled_tools` | `["write_file","edit_file"]` | 禁用工具列表 |
-| `mock_script` | `[]` | mock 脚本数组 |
-| `require_confirmation` | `true` | 代码固定为 true，不可通过配置关闭 |
+| 配置项                    | 默认值                           | 说明                                                                  |
+| ---------------------- | ----------------------------- | ------------------------------------------------------------------- |
+| `provider`             | `deepseek`                    | 模型提供方：`deepseek` / `openai` / `mock`                                |
+| `base_url`             | `https://api.deepseek.com/v1` | API 地址，必须 `https://`                                                |
+| `model`                | `deepseek-chat`               | 模型名；可换 `deepseek-reasoner` 查看思维链                                    |
+| `api_key_file`         | `$HOME/.ai/key`               | API key 文件（0600，拒绝符号链接）                                             |
+| `timeout_ms`           | `30000`                       | 单次 HTTP 请求超时（毫秒）                                                    |
+| `max_tokens`           | `512`                         | 回复 token 上限                                                         |
+| `temperature`          | `0`                           | 采样温度                                                                |
+| `max_steps`            | `4`                           | AgentLoop 单轮最多模型调用步数；只读工具循环耗尽时以 `Reached the maximum step limit` 结束 |
+| `session_dir`          | `$HOME/.ai/sessions`          | 会话 JSONL 目录（自动加入只读拒绝路径）                                             |
+| `allowed_roots`        | `["$HOME", "/tmp"]`           | 只读工具可访问根目录                                                          |
+| `deny_read_paths`      | 见上                            | 只读拒绝路径（并集，优先于 allowed\_roots）                                       |
+| `deny_commands`        | 见上                            | 禁止提议/执行的命令（各层并集，C 侧与 Rust 侧均校验）                                     |
+| `disabled_tools`       | `["write_file","edit_file"]`  | 禁用工具列表                                                              |
+| `mock_script`          | `[]`                          | mock 脚本数组                                                           |
+| `require_confirmation` | `true`                        | 代码固定为 true，不可通过配置关闭                                                 |
 
 ### 6.3 交互式 shell 操作（EwokOS 与 Linux）
 
 #### 自动路由规则
 
-| 输入 | 行为 |
-|---|---|
-| 已有系统命令（`date`、`ls`、`ai` 等） | 按原 shell 执行，不调用 AI |
-| 内建命令 `exit`/`cd`/`export`/`history`/`set_stdio` | 原 shell 执行 |
-| 含未引用 `;`/`\|`/`&`/`>`/`<` 的输入 | 按原 shell 语法执行，不触发 AI |
-| 绝对/相对路径命令（`/bin/ls`、`./app`） | 原 shell 执行 |
-| `!<命令>` | 去掉 `!` 强制按原 shell 命令执行 |
-| 其它自然语言/未知命令 | 自动调用 `/bin/ai ask --mode shell --session shell-<pid>` |
+| 输入                                              | 行为                                                    |
+| ----------------------------------------------- | ----------------------------------------------------- |
+| 已有系统命令（`date`、`ls`、`ai` 等）                      | 按原 shell 执行，不调用 AI                                    |
+| 内建命令 `exit`/`cd`/`export`/`history`/`set_stdio` | 原 shell 执行                                            |
+| 含未引用 `;`/`\|`/`&`/`>`/`<` 的输入                   | 按原 shell 语法执行，不触发 AI                                  |
+| 绝对/相对路径命令（`/bin/ls`、`./app`）                    | 原 shell 执行                                            |
+| `!<命令>`                                         | 去掉 `!` 强制按原 shell 命令执行                                |
+| 其它自然语言/未知命令                                     | 自动调用 `/bin/ai ask --mode shell --session shell-<pid>` |
 
 - EwokOS 启用条件（`system/basic/bin/shell/ai_bridge.c`）：`EWOK_AI_SHELL=0` 关闭；`=1` 强制（要求 `fd_in==0`）；未设置时在本地 TTY（`isatty(0)==1`）或交互式远程登录（`CONSOLE_ID=ssh`/`telnet`，sshd/telnetd 用管道驱动 stdin 也启用）启用；`-c` 一次性命令、脚本模式、管道 stdin 不启用。
 - Linux：由 `projects/ai/linux/ai.sh` 的 `command_not_found_handle(r)` 集成，仅交互式 bash/zsh 触发；确认后通过批准队列回到父 shell 执行（`cd`/`export` 持久生效）。
@@ -521,6 +525,7 @@ ai config
 4. 每次桥接决策追加审计行到 `$HOME/.ai/audit.jsonl`（`event: shell_bridge`，含 `exec`/`accepted`/`cmd`/`ts`）。
 
 注意：
+
 - 确认必须在**同一个交互终端**输入 `y`；不存在自动确认开关（`require_confirmation` 强制为 true）。
 - 无交互通道（`ssh host '<cmd>'` 一次性执行、脚本、管道 stdin）不会进入 AI 确认流程，应由调用方直接执行确定命令。
 - SSH 交互登录（有 pty 或无 pty 的交互 shell channel）会像本地控制台一样进入桥接；输入系统命令仍直接执行，不产生额外延迟。
@@ -539,7 +544,7 @@ tail -n 20 $HOME/.ai/audit.jsonl  # 查看桥接/Rust 审计记录（不含 key 
 - SSH 中输入中文仍显示 `'<原文>' not found!`：旧镜像未对 SSH 管道 stdin 启用路由；升级到包含 `CONSOLE_ID=ssh/telnet` 判定的镜像后，交互式 SSH 登录即可自动路由。
 - HTTPS 报 `failed to connect ... resource temporarily unavailable (errno=1)`：旧版本 socket 非阻塞 connect 未返回 `EINPROGRESS` 导致误判连接失败；升级到已修复 `system/network/libs/socket/src/socket.c` 的镜像即可。
 
----
+***
 
 ## 7. 安全说明与已知限制
 
@@ -551,7 +556,7 @@ tail -n 20 $HOME/.ai/audit.jsonl  # 查看桥接/Rust 审计记录（不含 key 
 6. **AgentLoop 步数限制**：默认 `max_steps=4`，单轮最多 4 次模型调用；模型若只调用只读工具（或编造未注册工具）而不产出 `shell` 提议，会以 `Reached the maximum step limit` 结束，可在 `$HOME/.ai/ai.json` 增大 `max_steps`（见 §6.3）。
 7. **远程 shell 与确认**：交互式 SSH/telnet 登录 shell（`CONSOLE_ID=ssh/telnet`）与本地 TTY 一样启用 AI 路由；`ssh host '<cmd>'` 的 `-c` 一次性执行、脚本、管道 stdin 不启用。命令提议必须由用户在同一个交互终端输入 `y`，不存在自动确认开关。
 
----
+***
 
 ## 8. 测试与验证
 
@@ -574,33 +579,33 @@ cargo build --release --locked --target-dir /tmp/ai-target -p ai-linux
 - Linux shell：真实 bash/zsh PTY 验证父 shell 中 `cd`/`export` 持久、取消无残留、队列权限校验；
 - 发布前检查：正式镜像、`build_aarch64/bin/{ai,shell}`、`etc/ai/*.json` 与源码一致；`/bin/ai` 为静态 ELF；镜像与配置扫描无 API key。
 
----
+***
 
 ## 9. 常见问题排查
 
-| 现象 | 排查/解决 |
-|---|---|
-| `make projs ai` 后重新 `make x` 导致 AI 不生效 | 构建顺序错误：必须 `make x` → `make projs ai` → `make sd`，不要在 `projs` 后再执行 `make x` |
-| 烧录后系统仍是旧版本 | 单独编译不会更新 `root_aarch64.img`，需重新 `make sd` 并重新烧录 |
-| `ai` 启动报密钥权限错误（exit 2） | 检查 `$HOME/.ai/key` 权限，执行 `chmod 600 $HOME/.ai/key` 与 `chmod 700 $HOME/.ai` |
-| 真机 HTTPS 证书校验失败 | 检查系统时间是否停在 1970，需通过 `timed`/NTP 校时；检查 DNS/出网（`ping 223.5.5.5`） |
-| 真机无网络 | 默认 `init.rd` 中 `wland`/`netd` 为注释状态，需仅在测试设备本地配置并启用 |
-| QEMU 中无法调用真实 API | QEMU `raspi3b` 无 WiFi 模型，属预期；使用 `mock` 验证流程 |
-| `/bin/ai` 不存在或异常时 shell 卡住 | 桥接已设置 120s 看门狗并回退 `not found!`；检查镜像中 `/bin/ai` 是否存在及网络服务状态 |
-| EwokOS 构建报 `aarch64-none-elf-*` 找不到 | 确认 `export PATH=/opt/aarch64-none-elf/bin:$PATH` |
-| `hardwares` 推送提示 Git LFS 未安装 | 安装 `git-lfs`（主机构建工具）后再推送 |
-| `ai: network/TLS/HTTP request failed ... resource temporarily unavailable (errno=1)` | 旧镜像中 socket 非阻塞 connect 未返回 `EINPROGRESS`，被 tinyhttpsc 误判为失败；升级到已修复 `system/network/libs/socket/src/socket.c` 的镜像 |
-| `Reached the maximum step limit (max_steps=4); the tool-call loop was aborted` | 默认步数上限 4，模型只调用了只读/未注册工具（如编造的 TodoItem）未产出 `shell` 提议；在 `$HOME/.ai/ai.json` 增大 `max_steps`（如 12），或直接要求“只给出一条 shell 命令” |
-| SSH 交互 shell 输入自然语言报 `'<原文>' not found!` | 旧镜像仅 `isatty(0)==1` 时启用 AI 路由；升级到包含 `CONSOLE_ID=ssh/telnet` 判定的 `ai_bridge.c` 后，交互式 SSH/telnet 登录自动路由（`-c`/脚本模式仍不触发） |
-| `ai model set --api-key ...` 报不支持 | 命令行明文 key 参数已禁用；改用 `printf '%s\n' 'sk-...' \| ai model set ... --api-key-stdin` 或交互式向导/手动文件 |
-| `make_sdcard_img.py` 报 `根分区不是 ext2/ext3（magic=0x0000` | 有并发 `make sd` / `make sdcard` 正在重写 `root_aarch64.img`；等待其结束后重跑打包，避免并发操作同一镜像 |
-| 整卡镜像烧录后仍为旧系统 | 仅执行 `make sd` 只更新 `root_aarch64.img`；需重新 `make sdcard`（或 `tools/make_sdcard_img.py`）生成完整整卡镜像并烧录到 SD 卡起始位置 |
+| 现象                                                                                   | 排查/解决                                                                                                                 |
+| ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `make projs ai` 后重新 `make x` 导致 AI 不生效                                               | 构建顺序错误：必须 `make x` → `make projs ai` → `make sd`，不要在 `projs` 后再执行 `make x`                                            |
+| 烧录后系统仍是旧版本                                                                           | 单独编译不会更新 `root_aarch64.img`，需重新 `make sd` 并重新烧录                                                                       |
+| `ai` 启动报密钥权限错误（exit 2）                                                               | 检查 `$HOME/.ai/key` 权限，执行 `chmod 600 $HOME/.ai/key` 与 `chmod 700 $HOME/.ai`                                            |
+| 真机 HTTPS 证书校验失败                                                                      | 检查系统时间是否停在 1970，需通过 `timed`/NTP 校时；检查 DNS/出网（`ping 223.5.5.5`）                                                        |
+| 真机无网络                                                                                | 默认 `init.rd` 中 `wland`/`netd` 为注释状态，需仅在测试设备本地配置并启用                                                                    |
+| QEMU 中无法调用真实 API                                                                     | QEMU `raspi3b` 无 WiFi 模型，属预期；使用 `mock` 验证流程                                                                           |
+| `/bin/ai` 不存在或异常时 shell 卡住                                                           | 桥接已设置 120s 看门狗并回退 `not found!`；检查镜像中 `/bin/ai` 是否存在及网络服务状态                                                            |
+| EwokOS 构建报 `aarch64-none-elf-*` 找不到                                                  | 确认 `export PATH=/opt/aarch64-none-elf/bin:$PATH`                                                                      |
+| `hardwares` 推送提示 Git LFS 未安装                                                         | 安装 `git-lfs`（主机构建工具）后再推送                                                                                              |
+| `ai: network/TLS/HTTP request failed ... resource temporarily unavailable (errno=1)` | 旧镜像中 socket 非阻塞 connect 未返回 `EINPROGRESS`，被 tinyhttpsc 误判为失败；升级到已修复 `system/network/libs/socket/src/socket.c` 的镜像     |
+| `Reached the maximum step limit (max_steps=4); the tool-call loop was aborted`       | 默认步数上限 4，模型只调用了只读/未注册工具（如编造的 TodoItem）未产出 `shell` 提议；在 `$HOME/.ai/ai.json` 增大 `max_steps`（如 12），或直接要求“只给出一条 shell 命令” |
+| SSH 交互 shell 输入自然语言报 `'<原文>' not found!`                                             | 旧镜像仅 `isatty(0)==1` 时启用 AI 路由；升级到包含 `CONSOLE_ID=ssh/telnet` 判定的 `ai_bridge.c` 后，交互式 SSH/telnet 登录自动路由（`-c`/脚本模式仍不触发）  |
+| `ai model set --api-key ...` 报不支持                                                    | 命令行明文 key 参数已禁用；改用 `printf '%s\n' 'sk-...' \| ai model set ... --api-key-stdin` 或交互式向导/手动文件                           |
+| `make_sdcard_img.py` 报 `根分区不是 ext2/ext3（magic=0x0000`                                | 有并发 `make sd` / `make sdcard` 正在重写 `root_aarch64.img`；等待其结束后重跑打包，避免并发操作同一镜像                                           |
+| 整卡镜像烧录后仍为旧系统                                                                         | 仅执行 `make sd` 只更新 `root_aarch64.img`；需重新 `make sdcard`（或 `tools/make_sdcard_img.py`）生成完整整卡镜像并烧录到 SD 卡起始位置             |
 
----
+***
 
 ## 10. 相关文档
 
-- [projects/ai/README_CN.md](../../projects/ai/README_CN.md)：项目详细中文说明（模块、接口、函数、测试与限制）
+- [projects/ai/README\_CN.md](../../projects/ai/README_CN.md)：项目详细中文说明（模块、接口、函数、测试与限制）
 - [projects/ai/README.md](../../projects/ai/README.md)：项目英文说明
 - [AI支持EwokOS后续开发代码规范.md](./AI支持EwokOS后续开发代码规范.md)：后续开发编码、命名、注释、安全与测试规范
 - [ROADMAP.md](./ROADMAP.md)：暂缓安全事项路线图（本地 API key 加密/防泄露、内核熵源、真机验收）
