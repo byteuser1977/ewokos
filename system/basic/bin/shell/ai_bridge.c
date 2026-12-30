@@ -78,7 +78,17 @@ int ai_shell_enabled(int fd_in, const char* oneshot) {
         if(strcmp(env, "1") == 0)
             return (fd_in == 0) ? 1 : 0;
     }
-    return (fd_in == 0 && isatty(0) == 1) ? 1 : 0;
+    if(fd_in != 0)
+        return 0;
+    if(isatty(0) == 1)
+        return 1;
+    /* sshd/telnetd drive the login shell through pipes, so stdin is not a
+     * tty there; the remote console is still interactive (CONSOLE_ID is set
+     * by the daemon) and needs the same command-vs-AI routing. */
+    const char* cid = getenv("CONSOLE_ID");
+    if(cid != NULL && (strcmp(cid, "ssh") == 0 || strcmp(cid, "telnet") == 0))
+        return 1;
+    return 0;
 }
 
 static int has_unquoted_special(const char* s) {
