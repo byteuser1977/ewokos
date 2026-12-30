@@ -25,7 +25,7 @@ function initSite(data, parentSection) {
   var brand = document.createElement("a");
   brand.className = "brand";
   brand.href = href("home");
-  brand.innerHTML = "EWOK<em>OS</em>";
+  brand.innerHTML = '<img class="brand-icon" src="images/ewokos-icon-64.png" alt="EwokOS mascot">EWOK<em>OS</em>';
   nav.appendChild(brand);
   data.nav.forEach(function (item) {
     var link = document.createElement("a");
@@ -42,4 +42,14 @@ function initSite(data, parentSection) {
   repo.textContent = "github.com/" + data.repo;
   src.append("source: ", repo);
   return { href: href, markNav: markNav, article: article };
+}
+
+/* GitHub Pages serves assets with Cache-Control: max-age=600; a
+   network-first worker keeps refreshes fresh in browsers where it is
+   allowed. Best-effort: failures (private mode, blocked storage) leave
+   plain HTTP loading intact. */
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("sw.js").catch(function () {});
+  });
 }

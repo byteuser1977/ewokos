@@ -269,6 +269,33 @@ int g2d_get_version(uint32_t* ver) {
     return ret;
 }
 
+int g2d_get_canvas_cacheable(int* cacheable) {
+    proto_t in;
+    proto_t out;
+    int32_t dummy = 0;
+    int ret;
+
+    if(cacheable == NULL)
+        return G2D_ERR_FAILED;
+    *cacheable = 0;
+
+    int pid = g2d_dev_pid();
+    if(pid <= 0)
+        return G2D_ERR_FAILED;
+
+    PF->init(&in)->add(&in, &dummy, sizeof(dummy));
+    PF->init(&out);
+    ret = dev_cntl_by_pid(pid, G2D_DEV_CNTL_GET_CANVAS_CACHE, &in, &out);
+    if(ret == 0) {
+        ret = proto_read_int(&out);
+        if(ret == 0)
+            *cacheable = proto_read_int(&out);
+    }
+    PF->clear(&out);
+    PF->clear(&in);
+    return ret;
+}
+
 int g2d_blit_to_phy(const g2d_blit_to_phy_req_t* req) {
     if(req == NULL)
         return G2D_ERR_FAILED;
@@ -414,4 +441,53 @@ int g2d_cl_program_free(const g2d_cl_program_free_req_t* req) {
     if(req == NULL)
         return G2D_ERR_FAILED;
     return g2d_send_struct(G2D_DEV_CNTL_CL_PROGRAM_FREE, req, sizeof(*req));
+}
+
+int g2d_kllm_map(uint64_t gpu_va, uint64_t dma_va, uint32_t bytes) {
+    g2d_kllm_map_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.magic = G2D_KLLM_MAP_REQ_MAGIC;
+    req.gpu_va = gpu_va;
+    req.dma_va = dma_va;
+    req.bytes = bytes;
+    return g2d_send_struct(G2D_DEV_CNTL_KLLM_MAP, &req, sizeof(req));
+}
+
+int g2d_kllm_submit(uint64_t cmd_va, uint32_t cmd_bytes) {
+    g2d_kllm_submit_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.magic = G2D_KLLM_SUBMIT_REQ_MAGIC;
+    req.cmd_va = cmd_va;
+    req.cmd_bytes = cmd_bytes;
+    return g2d_send_struct(G2D_DEV_CNTL_KLLM_SUBMIT, &req, sizeof(req));
+}
+
+/* Dynamic shader registration rides the CL_PROGRAM two-int reply pattern:
+   status int first, then the non-negative shader id on success. */
+int g2d_kllm_register(uint64_t cmd_va, uint32_t cmd_bytes) {
+    g2d_kllm_register_req_t req;
+    proto_t in;
+    proto_t out;
+    int pid;
+    int ret;
+
+    pid = g2d_dev_pid();
+    if(pid <= 0)
+        return G2D_ERR_FAILED;
+
+    memset(&req, 0, sizeof(req));
+    req.magic = G2D_KLLM_REG_REQ_MAGIC;
+    req.cmd_va = cmd_va;
+    req.cmd_bytes = cmd_bytes;
+    PF->init(&in)->add(&in, &req, sizeof(req));
+    PF->init(&out);
+    ret = dev_cntl_by_pid(pid, G2D_DEV_CNTL_KLLM_REGISTER, &in, &out);
+    if(ret == 0) {
+        ret = proto_read_int(&out);        /* handler status (0 == accepted) */
+        if(ret == 0)
+            ret = proto_read_int(&out);    /* the shader id (>= 0) */
+    }
+    PF->clear(&out);
+    PF->clear(&in);
+    return ret;
 }

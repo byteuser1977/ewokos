@@ -45,7 +45,10 @@ KUDA 让 CUDA driver API 代码在 EwokOS 上**源码级原样**编译运行：�
 | `ops.v3d` 镜像格式 | [`hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h`](../../hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h) |
 | raspi5 板级测试 / graph 测试 | [`hardwares/raspi5/system/libs/kuda/test/vec_add.c`](../../hardwares/raspi5/system/libs/kuda/test/vec_add.c)、[`test/graph.c`](../../hardwares/raspi5/system/libs/kuda/test/graph.c) |
 | Strix Halo gfx1151 KUDA BSP（g2dd 通道） | [`hardwares/amd/strix.halo/system/libs/kuda/src/backend_g2d.c`](../../hardwares/amd/strix.halo/system/libs/kuda/src/backend_g2d.c)、[`bsp_cl.c`](../../hardwares/amd/strix.halo/system/libs/bsp/src/bsp_cl.c) |
+| Apple M4 AGX KUDA BSP（g2dd 通道） | [`hardwares/apple/m4/system/libs/kuda/src/backend.c`](../../hardwares/apple/m4/system/libs/kuda/src/backend.c)、[`image.c`](../../hardwares/apple/m4/system/libs/kuda/src/image.c) |
+| `ops.m4` 镜像格式 | [`hardwares/apple/m4/system/libs/kuda/include/`](../../hardwares/apple/m4/system/libs/kuda/include/) |
 | raspi5 上板流程与实测结果 | [`raspi5-kuda-step-by-step.zh.md`](../benchmark/raspi5-kuda-step-by-step.zh.md) |
+| M4 上板流程与实测结果 | [`apple-m4-kuda-step-by-step.zh.md`](../benchmark/apple-m4-kuda-step-by-step.zh.md) |
 | 板级测试流程与实测结果 | [`q8b-kuda-test-flow.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-test-flow.md)、[`q8b-kuda-gemv-optimization.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-gemv-optimization.md)、[`q8b-rebuild-llm-report-20261201.md`](../../hardwares/qcom/8gen3/docs/q8b-rebuild-llm-report-20261201.md) |
 
 ---
@@ -106,7 +109,8 @@ JavaScript）仍走 on-device JIT。
    二进制镜像解析、设备模型、硬件提交、算子集
    今天: qcom/8gen3 (Adreno 690)、nvidia/orin.nano (GA10B)、
          spacemit/k3 (A100 RVV)、raspi5 (VideoCore VII V3D 7.1)、
-         zhihe/a210 (TORQ RVV)、amd/strix.halo (Radeon 8060S gfx1151)
+         zhihe/a210 (TORQ RVV)、amd/strix.halo (Radeon 8060S gfx1151)、
+         apple/m4 (AGX Apple9)
 ```
 
 核心只通过 `struct kuda_backend` 虚表与后端对话——覆盖 probe、设备查询、
@@ -405,6 +409,71 @@ KUDA 后端。板子带 GUI 启动，`g2dd` 已持有 MES compute 队列；MES �
 ~800MB Llama-3.2-1B GGUF 完整设备常驻在这块 `sys_dma` 内存里 —— 权重、
 KV cache 与 rope 表全程不进进程堆（python3 堆 43MB）—— 并从板上经
 HTTP 对外服务（[30](30-vllm.zh.md)、[34](34-sglang.zh.md)）。
+
+### Apple M4 AGX 路径：守护进程通道上的动态着色器注册
+
+M4 BSP
+（[`backend.c`](../../hardwares/apple/m4/system/libs/kuda/src/backend.c)、
+[`image.c`](../../hardwares/apple/m4/system/libs/kuda/src/image.c)）是第二个
+**不独占 GPU** 的后端——与 Strix Halo 一样搭乘 `g2dd`，后者自启动起就持有
+AGX 提交队列。新东西在于计算着色器是**运行时注册**的，而不是烘焙进一张
+固定表。
+
+- **`m4k` 镜像。** `kudacc --target apple.m4` 产出 `ops.m4`：一个头（magic、
+  版本、kernel 数）加每 kernel 一条记录，携带 main/launch blob、资源绑定、
+  uniform dword 索引与编译出的 local 形状。`m4_module_parse` 在任何东西
+  触及 GPU 之前先校验整个结构：记录边界、`main`/`launch` 的 8 字节对齐、
+  `resource_count ≤ 7`、`uniform_dwords ≤ 64` 且每个 dword 索引落在该窗口
+  内、指针/标量序号、`param_total` 之内的参数，以及 `code_entry < main_bytes`。
+- **惰性注册。** `m4_shader_register` 在首次使用时经 g2dd 通道上的
+  `KLLM_REGISTER` verb 为每个 kernel 分配一个 AGX 动态槽位。
+  `g2dd_handle_kllm_register`
+  （[`g2dd.c`](../../system/gui/drivers/g2dd/g2dd.c)）把客户端 blob 当作
+  不可信输入重新校验——magic、`cmd_bytes` 落在
+  `[sizeof(hdr), 1MB]`、`cmd_va` 在 `sys_dma` 窗口内、随后对取整后的尺寸做
+  `g2d_dma_map`——再由 `bsp_g2d_kllm_register` 复查偏移、尺寸、对齐、
+  `code_entry`、local size ≤ 1024 与 NUL 结尾的名字，最后
+  `agx_shader_register` 复查 `resource_binding[i] ≤ 7`。launch blob 的形状
+  必须精确等于 `82 + 24 × N`。
+- **发射归一化。** `m4_launch` 把 workgroup 数重新推导为
+  `ceil(grid × block / 编译出的 local_size)`，其中 `local_size` 来自
+  `__launch_bounds__`（默认 **128**），并经 params UBO 暴露
+  `gridDim`/`blockDim`（`u_gdim` = group 数，`u_bdim` = 编译出的 local 形状），
+  使 grid-stride 体里 `gridDim × blockDim` 仍等于总线程数。
+  `rows_per_group` 类 kernel 改按其 ROWS 参数定尺寸。这让调用者按 wave64
+  调好的发射**安全**，但未必**高效**——见 §31.7。
+- **着色器表上限：一次 daemon 生命周期 64 个不同 kernel。** 动态表有 64 个
+  槽位（`AGX_DYN_SHADER_MAX`）；完全相同的重复注册按内容哈希去重，但没有
+  unregister verb，因此在一次 `g2dd` 生命周期内注册超过 64 个不同 kernel
+  最终会返回 `LAUNCH_OUT_OF_RESOURCES`。
+- **延迟批处理：一次往返一个 token，而不是一次一个 launch。** 每次
+  `kuLaunchKernel` 把 job 及其参数页追加进每上下文的批命令缓冲；队列以一次
+  `g2d_kllm_submit` 刷出，单个固件 Work 里最多链 **195 个 job**
+  （`M4_KLLM_BATCH_MAX`），由 `g2dd` 在其 `agx_dispatch_kllm` 内跑到完成。
+  每次 sync、设备内存访问或批满时刷出。逐 launch 提交实测每次往返约
+  ~1.4 ms；批处理后边际成本仅 **~6.3 µs/job**——把整个 decode token
+  （~123 次 launch）批进一次往返，正是让这条计算路径可用的关键。流、事件
+  与时间戳都是空操作；`m4_graph_exec` 逐节点循环 `m4_launch` 进同一个批。
+- **显存。** `m4_mem_alloc` 返回 16 KiB 对齐的 `dma_alloc` 内存，
+  `m4_gpu_map` 从 `0x4000000000` 处的 bump 窗口发放 GPU VA。
+  `m4_module_unload` 只释放客户端 id 表。
+- **已声明的位宽收窄。** kudacc 没有 int64/fp64 降级，因此 `size_t` 权重
+  偏移按 32 位计算。每张张量低于 4GB 时无碍，超过则溢出。
+
+**kllm 路由。** M4 构建使用 `-DKLLM_SHARED_OPS=1`（它强制 `amd_ = true`，
+即选中 shared-ops 绑定路径）与 `-DKLLM_NO_SHARED_POOL=1`，配合
+`GPU_LIBS=-lkudabsp -lg2dclient`；`ops.m4` 被装载为
+`/models/kllm_ops.cubin`。该路径查找 **125** 个 kernel 名——15 个必需
+`LOOKUP` 加 110 个可选 `LOOKUP_OPT`——其中 **22** 个存在于 `ops.m4`：
+15 个必需项全部解析成功（所以初始化通过），但所有 AMD 融合快路径都不在，
+kllm 静默走未融合的回退。
+
+**状态：已上板验证。** 70 核 `ops.m4`（915258 字节 `m4k` 载荷）通过板上
+`kuda_vec_add` CPU 孪生套件，`llm` 解码路径在 AGX 上以逐位一致的 token id
+运行，tg127 达 **204–206 tok/s**（相对未优化的 28.19 tok/s 基线提升
+7.2 倍）；17 个被略去的 kernel 各自带明确理由。构建、部署、预期结果与完整
+优化阶梯见 [M4 benchmark 指南](../benchmark/apple-m4-kuda-step-by-step.zh.md)；
+与 Strix Halo 的效率对比见 [31 kudacc](31-kudacc.zh.md)。
 
 ## 28.7 动手试试
 

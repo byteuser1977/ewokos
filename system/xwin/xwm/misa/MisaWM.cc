@@ -81,6 +81,7 @@ void MisaWM::frostSlotFree(FrostSlot* s) {
 	s->frostValid = false;
 	s->lastUse = 0;
 	s->lastDraw = 0;
+	s->desktopEpoch = 0;
 }
 
 MisaWM::FrostSlot* MisaWM::frostSlotFor(ewokos_addr_t win) {
@@ -182,6 +183,7 @@ void MisaWM::ensureFrost(graph_t* desktop_g, xinfo_t* info) {
 	bool sameSource = slot->sourceId == xwm.draw.backdrop_id &&
 			slot->sourceW == desktop_g->w && slot->sourceH == desktop_g->h &&
 			slot->alpha == info->alpha &&
+			slot->desktopEpoch == desktopEpoch &&
 			memcmp(&slot->theme, &xwm.theme, sizeof(xwm.theme)) == 0;
 	if(!sameSource)
 		slot->frostValid = false;
@@ -190,6 +192,7 @@ void MisaWM::ensureFrost(graph_t* desktop_g, xinfo_t* info) {
 	slot->sourceH = desktop_g->h;
 	slot->theme = xwm.theme;
 	slot->alpha = info->alpha;
+	slot->desktopEpoch = desktopEpoch;
 	graph_t* backdropSharp = slot->backdropSharp;
 	graph_t* frostCache = slot->frostCache;
 
@@ -228,10 +231,13 @@ void MisaWM::ensureFrost(graph_t* desktop_g, xinfo_t* info) {
 		slot->generation = xwm.draw.frame.backdrop_generation;
 		/*Refresh both caches via graph_blt (routed to g2dd) rather than an
 		  uncached full-window CPU copy, then blur FROM the sharp snapshot,
-		  never from the previous blur.*/
+		  never from the previous blur. With frame_blur=0 frostRegion blits
+		  backdropSharp directly, so the duplicate copy is skipped.*/
 		graph_blt(desktop_g, 0, 0, fw, fhM, backdropSharp, 0, 0, fw, fhM);
-		graph_blt(backdropSharp, 0, 0, fw, fhM, frostCache, 0, 0, fw, fhM);
-		graph_gaussian_blur(frostCache, 0, 0, fw, fhM, xwm.theme.frameBlur);
+		if(xwm.theme.frameBlur > 0) {
+			graph_blt(backdropSharp, 0, 0, fw, fhM, frostCache, 0, 0, fw, fhM);
+			graph_gaussian_blur(frostCache, 0, 0, fw, fhM, xwm.theme.frameBlur);
+		}
 		slot->frostX = info->winr.x;
 		slot->frostY = info->winr.y;
 		slot->frostW = fw;
@@ -244,6 +250,13 @@ void MisaWM::ensureFrost(graph_t* desktop_g, xinfo_t* info) {
 			slot->frostX == info->winr.x && slot->frostY == info->winr.y &&
 			slot->frostW == fw && slot->frostH == fhM;
 	if(same) {
+		/*frame_blur=0 keeps the sharp cached backdrop; scanning a wide title
+		  band pixel-by-pixel on NOCACHE shm every frame exceeded xserverd's
+		  DRAW_FRAME budget and livelocked the whole compositor. the cache is
+		  refreshed whenever placement or desktop epoch changes.*/
+		if(xwm.theme.frameBlur == 0) {
+			return;
+		}
 		/*same placement: the display under the glass still holds our own last
 		  output, except where a window below (or the desktop) repainted over
 		  it. Accept only those overwritten pixels as backdrop and keep the
@@ -263,19 +276,24 @@ void MisaWM::ensureFrost(graph_t* desktop_g, xinfo_t* info) {
 			changed |= decontam(backdropSharp, frostCache, desktop_g, info, 0, fh-wd, fw, wd, tint);    //bottom
 		changed |= decontam(backdropSharp, frostCache, desktop_g, info, 0, wd, wd, fhM-2*wd, tint);      //left
 		changed |= decontam(backdropSharp, frostCache, desktop_g, info, fw-wd, wd, wd, fhM-2*wd, tint);  //right
-		/*title band: refresh everywhere except under the opaque paint (the two
+		/*title band: refresh everywhere except under the opaque paint (the three
 		  buttons and the centred title text), which would otherwise be read
 		  back as backdrop and ghost into the glass*/
 		gsize_t sz;
 		font_text_size(info->title, font, xwm.theme.fontSize, (uint32_t*)&sz.w, (uint32_t*)&sz.h);
 		int tx = (fw - (int)sz.w)/2;
 		int strip = (th - (int)sz.h)/2;
-		int bx = wd + 2*th; //right edge of the max button
-		changed |= decontam(backdropSharp, frostCache, desktop_g, info, 0, wd, fw, strip, tint);
-		changed |= decontam(backdropSharp, frostCache, desktop_g, info, bx, wd+strip, tx-bx, (int)sz.h, tint);
-		changed |= decontam(backdropSharp, frostCache, desktop_g, info, tx+(int)sz.w, wd+strip, tx, (int)sz.h, tint);
-		changed |= decontam(backdropSharp, frostCache, desktop_g, info, 0, wd+strip+(int)sz.h, fw, th-strip-(int)sz.h, tint);
-		if(changed) {
+		int bx = wd + 3*th; //right edge of the max button (close, min, max)
+		int right_tx = fw - (tx + (int)sz.w);
+		/*with frame_blur=0 the "frost" is the sharp backdrop itself; compare
+		  the display against our tint over the existing sharp pixels and
+		  update those pixels in place, avoiding a separate full-window cache.*/
+		graph_t* pred = xwm.theme.frameBlur > 0 ? frostCache : backdropSharp;
+		changed |= decontam(backdropSharp, pred, desktop_g, info, 0, wd, fw, strip, tint);
+		changed |= decontam(backdropSharp, pred, desktop_g, info, bx, wd+strip, tx-bx, (int)sz.h, tint);
+		changed |= decontam(backdropSharp, pred, desktop_g, info, tx+(int)sz.w, wd+strip, right_tx, (int)sz.h, tint);
+		changed |= decontam(backdropSharp, pred, desktop_g, info, 0, wd+strip+(int)sz.h, fw, th-strip-(int)sz.h, tint);
+		if(changed && xwm.theme.frameBlur > 0) {
 			/*blur FROM the sharp backdrop, never from the previous blur, so the
 			  frost cannot accumulate smear frame over frame. The copy goes
 			  through graph_blt (routed to g2dd for two shm canvases), never a
@@ -317,8 +335,10 @@ void MisaWM::ensureFrost(graph_t* desktop_g, xinfo_t* info) {
 	}
 	graph_blt(desktop_g, info->winr.x, info->winr.y, fw, fhM,
 			backdropSharp, 0, 0, fw, fhM);
-	graph_blt(backdropSharp, 0, 0, fw, fhM, frostCache, 0, 0, fw, fhM);
-	graph_gaussian_blur(frostCache, 0, 0, fw, fhM, xwm.theme.frameBlur);
+	if(xwm.theme.frameBlur > 0) {
+		graph_blt(backdropSharp, 0, 0, fw, fhM, frostCache, 0, 0, fw, fhM);
+		graph_gaussian_blur(frostCache, 0, 0, fw, fhM, xwm.theme.frameBlur);
+	}
 	slot->frostX = info->winr.x;
 	slot->frostY = info->winr.y;
 	slot->frostW = fw;
@@ -340,7 +360,13 @@ void MisaWM::frostRegion(graph_t* desktop_g, graph_t* frame_g, xinfo_t* info,
 	  can ever find a change. frostCache is already valid here.*/
 	(void)desktop_g;
 	FrostSlot* slot = findFrost(info->win);
-	if(slot == NULL || slot->frostCache == NULL)
+	if(slot == NULL)
+		return;
+	/*frame_blur=0 needs no blurred cache: backdropSharp is the sharp glass
+	  source and avoids maintaining/copying a second full-window canvas.*/
+	graph_t* src = (xwm.theme.frameBlur > 0 && slot->frostCache != NULL) ?
+			slot->frostCache : slot->backdropSharp;
+	if(src == NULL || src->buffer == NULL)
 		return;
 	/*Clip the region to what the cache actually holds, never read past it.
 	  ensureFrost sizes the cache to (winr minus the shadow bands - the whole
@@ -353,15 +379,15 @@ void MisaWM::frostRegion(graph_t* desktop_g, graph_t* frame_g, xinfo_t* info,
 	  degenerate rect is dropped.*/
 	if(gx < 0) { gw += gx; gx = 0; }
 	if(gy < 0) { gh += gy; gy = 0; }
-	if(gx + gw > slot->frostCache->w) gw = slot->frostCache->w - gx;
-	if(gy + gh > slot->frostCache->h) gh = slot->frostCache->h - gy;
+	if(gx + gw > src->w) gw = src->w - gx;
+	if(gy + gh > src->h) gh = src->h - gy;
 	if(gw <= 1 || gh <= 1)
 		return;
 
 	/*lay the cached frost into the frame, then wash it with a constant
 	  translucent tint. Neither step reads the live display, so a content
 	  update cannot feed the previous frame back into the glass.*/
-	graph_blt(slot->frostCache, gx, gy, gw, gh, frame_g, gx, gy, gw, gh);
+	graph_blt(src, gx, gy, gw, gh, frame_g, gx, gy, gw, gh);
 	/*the tint is a CONSTANT translucent color laid src-over the frost, so it
 	  is exactly a fill-with-alpha: graph_fill_rect routes color_a != 0xff to
 	  the g2d fill_alpha primitive, which moves the whole-client-area ws_blur
@@ -609,9 +635,25 @@ void MisaWM::getClose(xinfo_t* info, grect_t* rect) {
 	rect->h = xwm.theme.titleH;
 }
 
-void MisaWM::getMax(xinfo_t* info, grect_t* rect) {
+void MisaWM::getMin(xinfo_t* info, grect_t* rect) {
+	/*the traffic-light middle slot: between close and max. The draw dispatch
+	  gates draw_min on NO_RESIZE (like max) while get_frame_areas always asks
+	  for the min area, so drop the hit rect here for a non-resizable window -
+	  otherwise an invisible clickable band would sit where no button is drawn.*/
+	if(info->style & XWIN_STYLE_NO_RESIZE) {
+		memset(rect, 0, sizeof(grect_t));
+		return;
+	}
 	int frameW = (info->style & XWIN_STYLE_NO_FRAME) ? 0 : (int)xwm.theme.frameW;
 	rect->x = frameW + xwm.theme.titleH;
+	rect->y = frameW;
+	rect->w = xwm.theme.titleH;
+	rect->h = xwm.theme.titleH;
+}
+
+void MisaWM::getMax(xinfo_t* info, grect_t* rect) {
+	int frameW = (info->style & XWIN_STYLE_NO_FRAME) ? 0 : (int)xwm.theme.frameW;
+	rect->x = frameW + 2*xwm.theme.titleH;
 	rect->y = frameW;
 	rect->w = xwm.theme.titleH;
 	rect->h = xwm.theme.titleH;
@@ -624,7 +666,9 @@ void MisaWM::drawResize(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
 }
 
 void MisaWM::drawMin(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
-	(void)g; (void)info; (void)r; (void)top;
+	(void)info; (void)top;
+	graph_fill_circle_3d(g, r->x+r->w/2, r->y+r->h/2, r->w/2-3, 1, 0xffddaa22,
+			xwm.pressed == XWM_PRESS_MIN);
 }
 
 void MisaWM::drawMax(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
@@ -650,6 +694,13 @@ void MisaWM::updateTheme(bool loadFromX) {
 	XWM::updateTheme(loadFromX);
 }
 
+void MisaWM::drawDesktop(graph_t* g) {
+	desktopEpoch++;
+	if(desktopEpoch == 0)
+		desktopEpoch++;
+	XWM::drawDesktop(g);
+}
+
 MisaWM::~MisaWM(void) {
 	for(int i = 0; i < 4; i++)
 		if(roundMask[i] != NULL) graph_free(roundMask[i]);
@@ -658,6 +709,7 @@ MisaWM::~MisaWM(void) {
 }
 
 MisaWM::MisaWM(void) {
+	desktopEpoch = 1;
 	memset(roundMask, 0, sizeof(roundMask));
 	memset(frostSlots, 0, sizeof(frostSlots));
 	xwm.retained_decorations = true;
@@ -670,6 +722,7 @@ MisaWM::MisaWM(void) {
 		frostSlots[i].frostW = frostSlots[i].frostH = 0;
 		frostSlots[i].frostValid = false;
 		frostSlots[i].lastUse = 0;
+		frostSlots[i].desktopEpoch = 0;
 	}
 	frostTick = 0;
 	xwm.theme.desktopBGColor = 0xff555588;

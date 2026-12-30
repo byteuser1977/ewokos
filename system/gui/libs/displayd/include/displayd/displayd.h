@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <ewoksys/dispinfo.h>
 #include <graph/graph_ex.h>
+#include <ewoksys/proto.h>
 
 
 #ifdef __cplusplus
@@ -64,6 +65,32 @@ extern uint32_t fbdisplayd_flush_rect_to(const disp_info_t* fbinfo, const graph_
  * returned string is malloc'ed and freed by the caller; NULL means the
  * command is not supported. */
 extern void fbdisplayd_set_dev_cmd(char* (*dev_cmd)(int from_pid, int argc, char** argv));
+/* Opt-in custom dev_cntl dispatcher for vendor commands not used by the
+ * generic display control interface. Return 0 when handled, -1 otherwise. */
+extern void fbdisplayd_set_dev_cntl(int (*dev_cntl)(int cmd, proto_t* in, proto_t* out));
+
+/* Opt-in atomic page-flip, used ONLY for full-frame pushes. flip_begin()
+ * must make the back buffer safe to draw into (wait out any pending flip)
+ * and retarget get_info() at it; libfbdisplayd then re-reads the fbinfo
+ * snapshot and pushes a FULL frame (dirty rects cannot be honoured on a
+ * flip: the back buffer holds the frame from two flips ago). Dirty-rect
+ * pushes (cursor, partial repaints) stay on the legacy rect path into the
+ * scanned front buffer, so they never pay the flip wait or a full copy.
+ * flip_commit() presents the back buffer atomically (hardware page-flip
+ * at vblank) and is only called when the push wrote pixels; the library
+ * re-reads the fbinfo snapshot afterwards so a failed commit (driver
+ * restores the front) keeps legacy pushes on the scanned buffer.
+ * flip_begin returning non-zero keeps the legacy single-buffer push for
+ * that frame. Separate registration for the same reason as
+ * fbdisplayd_set_flush_rect(). NULL hooks = legacy behaviour. */
+extern void fbdisplayd_set_page_flip(int (*flip_begin)(void), void (*flip_commit)(void));
+
+/* Cap physical scan-out pushes to the panel refresh period (microseconds,
+   0 = unthrottled). Drivers that discovered the actual timing (EDID/DCP)
+   call this once; the gate coalesces/delays pushes inside do_flush so the
+   final onscreen frame rate never exceeds the panel refresh, independent of
+   how fast clients or the compositor produce frames. */
+extern void fbdisplayd_set_frame_period_us(uint32_t period_us);
 
 /* Re-push the frame the client last drew, without waiting for it to redraw.
  * Needed by drivers whose dev.cmd changes how pixels reach the panel (a

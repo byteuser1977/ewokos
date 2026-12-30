@@ -151,6 +151,18 @@ static int x_set_top(x_t* x, const char* name, proto_t* out) {
     xwin_t* win = x_get_win_by_name(x, name);
     PF->clear(out)->addi(out, -1);
     if(win != NULL) {
+        if(win->xinfo != NULL && !win->xinfo->visible) {
+            /*the app is minimized (hidden but alive): a dock click restores
+              it. Push VISIBLE=1 directly instead of show_win - that helper
+              also flips the XIM session state, which belongs to the input
+              method window alone. The client's set_visible(true) repaints
+              and asks for focus itself.*/
+            xevent_t e;
+            e.type = XEVT_WIN;
+            e.value.window.event = XEVT_WIN_VISIBLE;
+            e.value.window.v0 = 1;
+            x_push_event(x, win, &e);
+        }
         xwin_top(x, win);
         PF->clear(out)->addi(out, 0);
     }
@@ -329,12 +341,83 @@ int xserver_win_close(vdevice_t* dev, int fd, int from_pid, ewokos_addr_t node, 
   pointer at ~125Hz instead of the configured frame fps*/
 #define X_DRAG_STEP_MS 8
 
+/*drop the vnc mirror mapping (daemon died or never answered); the paced
+  probe re-attaches when a live vncd is back on /dev/vnc*/
+static void x_vnc_close(x_t* x) {
+    display_close(&x->vnc_display);
+    memset(&x->vnc_display, 0, sizeof(display_t));
+    x->vnc_display.fd = -1;
+    x->vnc_g = NULL;
+    x->vnc_active = false;
+    x->vnc_pid = -1;
+    x->vnc_uuid = 0;
+}
+
+/*vnc mirror step: probe /dev/vnc and, while attached, copy the frame just
+  presented to the panel into vncd's pixel shm and flush it. Runs in the
+  step main context with the server lock released, exactly like the panel
+  flush above - a slow or dead vncd must never stall input delivery.*/
+static void x_vnc_step(x_t* x, bool flushed) {
+    if(x->vnc_active) {
+        /*a respawned vncd owns new shm: drop the stale mapping*/
+        if(proc_check_uuid(x->vnc_pid, x->vnc_uuid) != x->vnc_uuid) {
+            slog("xserverd: /dev/vnc daemon went away, mirror detached\n");
+            x_vnc_close(x);
+            return;
+        }
+    }
+    else {
+        uint64_t now = kernel_tic_ms(0);
+        if(now - x->vnc_probe_ms < X_VNC_PROBE_MS)
+            return;
+        x->vnc_probe_ms = now;
+        int pid = dev_get_pid("/dev/vnc");
+        if(pid <= 0)
+            return;
+        if(display_open("/dev/vnc", 0, &x->vnc_display) != 0)
+            return;
+        if(display_fetch_graph(&x->vnc_display) == NULL) {
+            x_vnc_close(x);
+            return;
+        }
+        /*vncd tolerates a torn read (its tile diff heals on the next
+          flush), so drop the off-screen cache and blit straight into the
+          pixel shm: one copy per mirrored frame instead of two*/
+        if(x->vnc_display.cache_g != NULL) {
+            graph_free(x->vnc_display.cache_g);
+            x->vnc_display.cache_g = NULL;
+        }
+        x->vnc_g = x->vnc_display.g;
+        x->vnc_pid = pid;
+        x->vnc_uuid = proc_get_uuid(pid);
+        x->vnc_active = true;
+        x->vnc_mirror_req = true; /*push the current desktop right away*/
+        slog("xserverd: mirroring display to /dev/vnc (%dx%d)\n",
+                x->vnc_g->w, x->vnc_g->h);
+    }
+
+    if(!flushed && !x->vnc_mirror_req)
+        return;
+    x->vnc_mirror_req = false;
+
+    /*mirror what actually reached the panel: display.g is the fb shm the
+      flush just synced (displays[].g aliases the off-screen back buffer)*/
+    graph_t* src = x->displays[x->current_display].display.g;
+    if(src == NULL)
+        return;
+    int cw = src->w < x->vnc_g->w ? src->w : x->vnc_g->w;
+    int ch = src->h < x->vnc_g->h ? src->h : x->vnc_g->h;
+    if(cw <= 0 || ch <= 0)
+        return;
+    graph_blt(src, 0, 0, cw, ch, x->vnc_g, 0, 0, cw, ch);
+    if(display_flush(&x->vnc_display, false) < 0)
+        x_vnc_close(x); /*daemon died mid-frame: re-probe*/
+}
+
 int xserver_step(vdevice_t* dev, void* p) {
     (void)dev;
     x_t* x = (x_t*)p;
 
-    uint64_t tik = kernel_tic_ms(0);
-    uint32_t tm = 1000/x->config.fps;
 
     /*pending xwm switch staged by X_DCNTL_SET_CONF (setup X pane): kill the
       old WM and spawn the new one here in the clean main context, the same
@@ -552,6 +635,7 @@ int xserver_step(vdevice_t* dev, void* p) {
       the fb shm and the daemon reads that shm for the panel, so the sync
       must not race an in-flight push (tearing/flicker, seen on real panels
       like raspix whose framebuffer is scanned out continuously).*/
+    bool flushed = false;
     for(uint32_t i=0; i<DISP_MAX; i++) {
         x_display_t* display = &x->displays[i];
         if(!display->active)
@@ -565,8 +649,13 @@ int xserver_step(vdevice_t* dev, void* p) {
             display_flush(&display->display, true);
             display->flush_inflight = false;
             display->pending_flush = false;
+            flushed = true;
         }
     }
+
+    /*vnc mirror: same lock-free main context as the panel flush; also
+      picks up cursor-only frames presented by the input fast path*/
+    x_vnc_step(x, flushed);
 
     /*asleep: the black frame (if any) was just flushed above; nothing
       composites or flushes until wake, so idle at a coarse cadence that
@@ -580,14 +669,31 @@ int xserver_step(vdevice_t* dev, void* p) {
     /*a window drag tracks the pointer: pace tighter than the frame fps
       while one is active, so the drag frame doesn't lag a whole frame
       period behind*/
-    uint32_t quantum = tm;
+    uint32_t fps = x->config.fps > 0 ? x->config.fps : 30;
+    uint64_t period_us = 1000000ULL / fps;
     if(x->current.win_drag != NULL && x->current.drag_state != 0)
-        quantum = X_DRAG_STEP_MS;
+        period_us = X_DRAG_STEP_MS * 1000ULL;
 
-    uint32_t gap = (uint32_t)(kernel_tic_ms(0) - tik);
-    if(gap < quantum) {
-        gap = quantum - gap;
-        usleep(gap*1000);
+    /* Pace against an absolute microsecond deadline: the old ms-quantized
+      gap calculation drifted the server above its configured fps (the
+      final presentation cap). Missed slots are dropped, never caught up
+      with a burst, so the scanout update rate never exceeds config.fps.*/
+    uint64_t now_us = 0;
+    if(kernel_tic(NULL, &now_us) == 0) {
+        if(x->next_step_us == 0 ||
+                x->next_step_us + period_us * 4ULL < now_us)
+            x->next_step_us = now_us;
+        uint64_t next = x->next_step_us + period_us;
+        if(next > now_us) {
+            x->next_step_us = next;
+            usleep((useconds_t)(next - now_us));
+        }
+        else {
+            /* already past the next slot: start the next step immediately
+               rather than sleeping another full period (which would halve
+               the frame rate whenever a step overruns) */
+            x->next_step_us = now_us;
+        }
     }
     return 0;
 }

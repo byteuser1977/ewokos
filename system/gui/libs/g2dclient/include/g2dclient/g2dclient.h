@@ -63,8 +63,100 @@ enum {
 	   the program).  Only the strix.halo back end implements this; every
 	   other machine declines with the sticky G2D_ERR_NOT_SUPPORTED.
 	   Appended last to preserve command values. */
-	G2D_DEV_CNTL_CL_DISPATCH_KARG
+	G2D_DEV_CNTL_CL_DISPATCH_KARG,
+	/* kllm (AGX compute graph): map a client dma buffer at a chosen GPU VA,
+	   and submit a batch of compute jobs whose descriptors/params live in a
+	   client dma command buffer. Appended last to preserve command values. */
+	G2D_DEV_CNTL_KLLM_MAP,
+	G2D_DEV_CNTL_KLLM_SUBMIT,
+	/* kllm dynamic shader registration (kuda m4k images): the main/launch
+	   blobs plus their ABI metadata travel in a client dma command buffer;
+	   the back end copies them into free AGX code slots and answers the
+	   shader id as the reply's second int (the CL_PROGRAM two-int pattern).
+	   Only the apple/m4 back end implements this. Appended last to preserve
+	   command values. */
+	G2D_DEV_CNTL_KLLM_REGISTER,
+	/* Canvas backing-memory policy: 1 when the back end tolerates cached
+	   (WRBACK) shm canvases and performs its own cache maintenance around
+	   accelerator access; 0/unsupported keeps the legacy NOCACHE canvases.
+	   Appended last to preserve command values. */
+	G2D_DEV_CNTL_GET_CANVAS_CACHE
 };
+
+/* ---- kllm AGX compute graph IPC ------------------------------------------ */
+#define G2D_KLLM_MAP_REQ_MAGIC   0x4d4c4c4bu
+#define G2D_KLLM_SUBMIT_REQ_MAGIC 0x534c4c4bu
+#define G2D_KLLM_CMD_MAGIC       0x434c4c4bu
+
+typedef struct {
+	uint32_t magic;
+	uint32_t pad0;
+	uint64_t gpu_va;
+	uint64_t dma_va;
+	uint32_t bytes;
+	uint32_t pad1;
+} g2d_kllm_map_req_t;
+
+typedef struct {
+	uint32_t magic;
+	uint32_t cmd_bytes;
+	uint64_t cmd_va;
+} g2d_kllm_submit_req_t;
+
+typedef struct {
+	uint32_t shader_id;
+	uint32_t gx;
+	uint32_t gy;
+	uint32_t gz;
+	uint32_t params_off;
+	uint32_t params_size;
+	uint64_t res_va[8];
+} g2d_kllm_job_t;
+
+typedef struct {
+	uint32_t magic;
+	uint32_t count;
+	uint32_t total_bytes;
+	uint32_t reserved;
+} g2d_kllm_cmd_hdr_t;
+
+int g2d_kllm_map(uint64_t gpu_va, uint64_t dma_va, uint32_t bytes);
+int g2d_kllm_submit(uint64_t cmd_va, uint32_t cmd_bytes);
+
+/* ---- kllm dynamic shader registration (kuda m4k) ------------------------- */
+#define G2D_KLLM_REG_REQ_MAGIC  0x524c4c4bu
+#define G2D_KLLM_REG_CMD_MAGIC  0x474c4c4bu
+
+typedef struct {
+	uint32_t magic;
+	uint32_t cmd_bytes;
+	uint64_t cmd_va;
+} g2d_kllm_register_req_t;
+
+/* dma command buffer layout: this header, then the main blob at main_off
+   and the launch blob at launch_off (both 8-byte aligned, inside
+   total_bytes).  name is NUL-terminated; resource_binding follows the
+   agx_kjob convention (binding 3 = per-job params page).  code_entry is the
+   preamble offset within the main blob (the launch branch targets it); the
+   header is kept 8-byte aligned so main_off = sizeof(header) stays aligned. */
+typedef struct {
+	uint32_t magic;
+	uint32_t total_bytes;
+	uint32_t main_off;
+	uint32_t main_size;
+	uint32_t launch_off;
+	uint32_t launch_size;
+	uint32_t code_entry;
+	uint32_t reserved;
+	uint16_t local[3];
+	uint8_t resource_count;
+	uint8_t pad0;
+	uint8_t resource_binding[8];
+	char name[128];
+} g2d_kllm_reg_cmd_t;
+
+/* answers the registered shader id (>= 0) or a negative G2D_ERR code */
+int g2d_kllm_register(uint64_t cmd_va, uint32_t cmd_bytes);
 
 /* portablegl GPU (V3D 3D-pipeline) offload.  Only the raspi5 back end
    implements these; every other machine declines both ops with the sticky
@@ -1219,6 +1311,11 @@ int g2d_get_clock(uint32_t* hz);
    target is available. The shared app-side compiler selects its backend
    through pglc_version_supported(), without board-specific client code. */
 int g2d_get_version(uint32_t* ver);
+
+/* Query whether shm canvases should be allocated cacheable (WRBACK) on this
+   board. Returns 0 with *cacheable set to 1/0, or negative when the daemon
+   does not implement the query (treat as 0 = keep NOCACHE canvases). */
+int g2d_get_canvas_cacheable(int* cacheable);
 
 #ifdef __cplusplus
 }

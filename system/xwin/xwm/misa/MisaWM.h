@@ -47,6 +47,8 @@ class MisaWM : public XWM {
 
 	graph_t* roundMask[4];
 	int roundMaskSize;
+	uint32_t desktopEpoch;
+	void drawDesktop(graph_t* g) override;
 
 	/*Per-window frost cache. This used to be a SINGLE shared set of members, so
 	  on a full-screen rebuild - which a translucent window forces on nearly
@@ -73,6 +75,7 @@ class MisaWM : public XWM {
 		uint32_t generation;
 		xwm_theme_t theme;
 		bool alpha;
+		uint32_t desktopEpoch;
 	};
 	FrostSlot frostSlots[MISA_FROST_SLOTS];
 	uint32_t frostTick;
@@ -87,6 +90,7 @@ protected:
 	void releaseWindow(ewokos_addr_t win);
 	void updateTheme(bool loadFromX);
 	void getMax(xinfo_t* info, grect_t* rect);
+	void getMin(xinfo_t* info, grect_t* rect);
 	void getClose(xinfo_t* info, grect_t* rect);
 
 	void drawMax(graph_t* g, xinfo_t* info, grect_t* r, bool top);

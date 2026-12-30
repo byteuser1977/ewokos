@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <ewoksys/kernel_tic.h>
 #include <string.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/syscall.h>
@@ -29,6 +30,34 @@ static float _zoom = 1.0;
 static int32_t _zwidth;
 static int32_t _zheight;
 static displayd_t* _fbdisplayd = NULL;
+/* final scan-out presentation gate: period derived from the panel's actual
+   timing by the driver (0 disables it for drivers without a refresh model) */
+static uint32_t _frame_period_us = 0;
+static uint64_t _last_push_us = 0;
+
+void fbdisplayd_set_frame_period_us(uint32_t period_us) {
+    _frame_period_us = period_us;
+    _last_push_us = 0;
+}
+
+static void presentation_gate(void) {
+    if(_frame_period_us == 0)
+        return;
+    uint64_t now = 0;
+    if(kernel_tic(NULL, &now) != 0)
+        return;
+    if(_last_push_us != 0) {
+        uint64_t due = _last_push_us + _frame_period_us;
+        if(now < due) {
+            uint64_t wait = due - now;
+            if(wait > 100000ULL)
+                wait = 100000ULL;
+            usleep((useconds_t)wait);
+            kernel_tic(NULL, &now);
+        }
+    }
+    _last_push_us = now;
+}
 static char _logo[256] = {0};
 static disp_shm_t* _cur_shm = NULL; /* live shm, for fbdisplayd_refresh() */
 
@@ -355,6 +384,28 @@ uint32_t fbdisplayd_rotate_to(const disp_info_t* fbinfo, const graph_t* g, int r
 
 static uint32_t (*_flush_rect)(const disp_info_t*, const graph_t*, const grect_t*) = NULL;
 static char* (*_dev_cmd)(int from_pid, int argc, char** argv) = NULL;
+static int (*_dev_cntl)(int cmd, proto_t* in, proto_t* out) = NULL;
+static int (*_flip_begin)(void) = NULL;
+static void (*_flip_commit)(void) = NULL;
+
+void fbdisplayd_set_page_flip(int (*flip_begin)(void), void (*flip_commit)(void)) {
+    _flip_begin = flip_begin;
+    _flip_commit = flip_commit;
+}
+
+/*retarget the push at the driver's back buffer. the fbinfo snapshot must
+  be re-read because get_info() now describes the other buffer (pointer
+  and phy_base both moved). returns 1 when the frame must end with a
+  flip commit, 0 for the legacy single-buffer push. */
+static void disp_get_info(void);
+static int flip_begin(void) {
+    if(_flip_begin == NULL || _flip_commit == NULL)
+        return 0;
+    if(_flip_begin() != 0)
+        return 0;
+    disp_get_info();
+    return 1;
+}
 
 void fbdisplayd_set_flush_rect(uint32_t (*flush_rect)(const disp_info_t* fbinfo,
         const graph_t* g, const grect_t* r)) {
@@ -363,6 +414,10 @@ void fbdisplayd_set_flush_rect(uint32_t (*flush_rect)(const disp_info_t* fbinfo,
 
 void fbdisplayd_set_dev_cmd(char* (*dev_cmd)(int from_pid, int argc, char** argv)) {
     _dev_cmd = dev_cmd;
+}
+
+void fbdisplayd_set_dev_cntl(int (*dev_cntl)(int cmd, proto_t* in, proto_t* out)) {
+    _dev_cntl = dev_cntl;
 }
 
 uint32_t fbdisplayd_flush_rect_to(const disp_info_t* fbinfo, const graph_t* g, const grect_t* r) {
@@ -531,9 +586,12 @@ static uint32_t fbdisplayd_rotate_rect_to(const disp_info_t* fbi, const graph_t*
     uint32_t pitch = disp_pitch32(fbi);
     uint8_t* base = (uint8_t*)(ewokos_addr_t)fbi->pointer +
             fbi->yoffset * pitch + fbi->xoffset * 4;
-    graph_t dst;
-    graph_init(&dst, (uint32_t*)base, fbi->width, fbi->height);
-    graph_blt(rot_cache, 0, 0, dw, dh, &dst, dx0, dy0, dw, dh);
+    /* A firmware scan-out FB can be row-padded (e.g. Orin NX adopts
+     * 1920x1080 with pitch 8192): copy row by row with the real pitch. */
+    for(int32_t y = 0; y < dh; y++)
+        fb_copy32(base + (uint32_t)(dy0 + y) * pitch + (uint32_t)dx0 * 4u,
+                rot_cache->buffer + (uint32_t)y * (uint32_t)dw,
+                (uint32_t)dw * 4u);
     return (uint32_t)rw * (uint32_t)rh * 4;
 }
 
@@ -691,9 +749,16 @@ static int disp_shm_nocache(void) {
             uint32_t ver = 0;
             /* only a hardware 2d engine needs uncontended non-cacheable
                canvases; a software/NEON backend runs on the cpu and gains
-               from cached mappings */
-            if(g2d_get_version(&ver) == 0 && ver != 0)
-                cached = 1;
+               from cached mappings. Backends that maintain cache
+               coherency themselves (Orin) keep the scan-out canvas
+               cacheable so CPU pushes/flushes run at cached speed. */
+            if(g2d_get_version(&ver) == 0 && ver != 0) {
+                int cacheable = 0;
+                if(g2d_get_canvas_cacheable(&cacheable) == 0 && cacheable == 1)
+                    cached = 0;
+                else
+                    cached = 1;
+            }
         }
     }
     return cached;
@@ -799,7 +864,10 @@ static int disp_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, pro
             PF->addi(ret, _zheight)->addi(ret, _zwidth)->addi(ret, _fbinfo.depth);
         else
             PF->addi(ret, _zwidth)->addi(ret, _zheight)->addi(ret, _fbinfo.depth);
-    }	
+    }
+    else if(_dev_cntl != NULL) {
+        return _dev_cntl(cmd, in, ret);
+    }
     return 0;
 }
 
@@ -950,7 +1018,10 @@ static int32_t do_flush(disp_shm_t* shm) {
     ctrl->dirty_num = 0; //consumed, next flush is full unless declared again
 
     ctrl->busy = 1;
-    int32_t res = -1;
+    /* hold the push until the next panel refresh slot so the final
+       onscreen frame rate stays capped even if clients/compositor run
+       faster (busy is already set, so async cursor flushes coalesce) */
+    presentation_gate();
     /*dirty-rect flushing: rotate 0 needs the driver's rect hook or the
       g2d physical-blit path (small rects on a hook-less gpu board must
       not cost a full-frame push); a rotated panel is handled in-library,
@@ -964,10 +1035,30 @@ static int32_t do_flush(disp_shm_t* shm) {
             dirty_ok = (_fbdisplayd->flush_rotate == fbdisplayd_rotate_to) &&
                     (_fbinfo.depth == 32);
     }
+    /* page-flip only for full-frame pushes: the back buffer holds the
+       frame from two flips ago, so a flipped push must be full-frame.
+       small dirty pushes (cursor, partial repaints) go straight to the
+       scanned front buffer via the rect path - making them flip would
+       cost a flip wait plus a full-frame copy per cursor move. */
+    int flipped = 0;
+    if(!dirty_ok)
+        flipped = flip_begin();
+    int32_t res = -1;
     if(dirty_ok)
         res = flush_dirty(shm, rects, num);
-    if(res < 0)
+    if(res < 0) {
+        /*rect path refused (merged area too big / hook refused geometry):
+          fall back to a full push, taking the flip path if not already on it */
+        if(!flipped)
+            flipped = flip_begin();
         res = flush(&_fbinfo, shm, _rotate);
+    }
+    if(flipped && res > 0) {
+        _flip_commit();
+        /*re-sync the snapshot: on a failed commit the driver restores its
+          fbinfo to the scanned front, and legacy pushes must follow it */
+        disp_get_info();
+    }
     ctrl->busy = 0;
     return res;
 }
@@ -999,7 +1090,13 @@ int fbdisplayd_refresh(void) {
     display_ctrl_t* ctrl = _cur_shm->ctrl;
     ctrl->dirty_num = 0;
     ctrl->busy = 1;
+    int flipped = flip_begin();
     uint32_t res = flush(&_fbinfo, _cur_shm, _rotate);
+    if(flipped && res > 0) {
+        _flip_commit();
+        /*keep the snapshot on the scanned front even if the commit failed */
+        disp_get_info();
+    }
     ctrl->busy = 0;
     return res > 0 ? 0 : -1;
 }

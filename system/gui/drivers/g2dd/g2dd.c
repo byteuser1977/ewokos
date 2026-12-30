@@ -38,6 +38,12 @@ extern int32_t bsp_g2d_clean(uint32_t* argb, ewokos_addr_t argb_phy, int32_t arg
    client stops offloading just that op. */
 #define G2DD_DEBUG 0
 
+/* Opt-in: the back end manages cache coherency for cacheable shm canvases
+   (Orin). Platforms that leave this weak default keep NOCACHE canvases. */
+__attribute__((weak)) int32_t bsp_g2d_canvas_cacheable(void) {
+	return 0;
+}
+
 
 /* g2d request counter: each debug line reports how many requests were
    served in the ~1s window since the previous line at that call site
@@ -55,10 +61,10 @@ static uint64_t _g2dd_req_cnt = 0;
    the attach/clip/CPU share of a request. Plain atomics: a stat, like
    _g2dd_req_cnt. */
 /* FILL_ALPHA is a synthetic slot (fill_triangle with a<0xff), so it must
-   sit past the last real command slot - now CL_DISPATCH_KARG (the KUDA
-   raw-kernarg compute command was appended after CLEAN_RECT), not
-   CL_PROGRAM_FREE. */
-#define G2DD_STAT_FILL_ALPHA (G2D_DEV_CNTL_CL_DISPATCH_KARG + 1) /* FILL_RECT, a<0xff */
+   sit past the last real command slot - now KLLM_REGISTER (the kuda m4k
+   shader registration verb was appended after KLLM_SUBMIT), not
+   CL_DISPATCH_KARG. */
+#define G2DD_STAT_FILL_ALPHA (G2D_DEV_CNTL_KLLM_REGISTER + 1) /* FILL_RECT, a<0xff */
 #define G2DD_STAT_CMDS (G2DD_STAT_FILL_ALPHA + 1)
 static uint64_t _g2dd_stat_cnt[G2DD_STAT_CMDS];
 static uint64_t _g2dd_stat_ns[G2DD_STAT_CMDS];
@@ -66,7 +72,7 @@ static const char* const _g2dd_stat_name[G2DD_STAT_CMDS] = {
 	"fill", "blit", "blit_alpha", "rotate", "scale", "clock", "blit_phy", "blur",
 	"rotate_phy", "fill_tri", "pgl_clear", "pgl_draw", "pgl_program", "version",
 	"cl_program", "cl_dispatch", "cl_free", "cl_defer", "cl_finish", "cl_batch",
-	"clean", "cl_karg", "fill_alpha"
+	"clean", "cl_karg", "kllm_map", "kllm_submit", "kllm_register", "fill_alpha"
 };
 
 /* g2dd runs multi-task (device_run with multi_task=true): dev_cntl
@@ -180,6 +186,26 @@ typedef struct {
 	int32_t shm_id; /* segment a cached mapping is bound to */
 	ewokos_addr_t phy; /* physical base of the buffer (device-reachable) */
 } g2d_attached_t;
+
+/* Flush/invalidate a cacheable shm canvas around an accelerator access.
+   DMA canvases use the uncached sys_dma window and shm canvases on other
+   boards stay NOCACHE, so both are skipped. sys_cache_op is capped at
+   16MiB per call; chunk larger canvases. */
+static void g2d_att_cache_sync(const g2d_attached_t* at, int op) {
+	if(at == NULL || at->buffer == NULL || at->size == 0 ||
+			at->dma != 0 || at->shm_id <= 0)
+		return;
+	if(bsp_g2d_canvas_cacheable() == 0)
+		return;
+	uint8_t* p = (uint8_t*)at->buffer;
+	uint32_t left = at->size;
+	while(left > 0) {
+		uint32_t n = left > (16u << 20) ? (16u << 20) : left;
+		sys_cache_op(p, n, op);
+		p += n;
+		left -= n;
+	}
+}
 
 static int32_t g2d_norm_degree(int32_t degree) {
 	return ((degree % 360) + 360) % 360;
@@ -1146,6 +1172,7 @@ static int32_t g2d_blit_render(const g2d_attached_t* dst,
    temp buffers first, then the rotated result is scaled into the dst
    rect */
 static int32_t g2dd_handle_blit(proto_t* in, uint8_t use_alpha) {
+
 	g2d_blit_req_t req;
 	g2d_attached_t dst;
 	g2d_attached_t src;
@@ -1678,7 +1705,10 @@ static int32_t g2dd_handle_pgl_clear(proto_t* in) {
 	}
 
 	stride = req.stride ? req.stride : dst.width * 4u;
+	g2d_att_cache_sync(&dst, SYS_CACHE_OP_CLEAN);
 	ret = bsp_g3d_clear(dst.buffer, dst.phy, (int32_t)dst.width, (int32_t)dst.height, stride, req.fmt, req.color, req.rb_swap);
+	if(ret == G2D_OK)
+		g2d_att_cache_sync(&dst, SYS_CACHE_OP_INVAL);
 	g2d_detach(&dst);
 	return ret;
 }
@@ -1890,7 +1920,29 @@ static int32_t g2dd_handle_pgl_draw(proto_t* in, int from_pid) {
 	}
 
 	stride = req.stride ? req.stride : dst.width * 4u;
+	/* Cacheable canvases: flush CPU-written inputs/dst to DRAM before the
+	   GPU reads/writes them, then drop stale CPU lines after dst is written. */
+	g2d_att_cache_sync(&dst, SYS_CACHE_OP_CLEAN);
+	g2d_att_cache_sync(&pos, SYS_CACHE_OP_CLEAN);
+	if(!col_absent)
+		g2d_att_cache_sync(&col, SYS_CACHE_OP_CLEAN);
+	if(have_z)
+		g2d_att_cache_sync(&z, SYS_CACHE_OP_CLEAN);
+	if(have_tex)
+		g2d_att_cache_sync(&tex, SYS_CACHE_OP_CLEAN);
+	if(have_uv)
+		g2d_att_cache_sync(&uv, SYS_CACHE_OP_CLEAN);
+	if(have_unif)
+		g2d_att_cache_sync(&unif, SYS_CACHE_OP_CLEAN);
+	{
+		uint32_t ci;
+		for(ci = 0; ci < G2D_PGL_MAX_TEX_UNITS; ci++)
+			if(have_ctex[ci])
+				g2d_att_cache_sync(&ctex[ci], SYS_CACHE_OP_CLEAN);
+	}
 	ret = bsp_g3d_draw(dst.phy, (int32_t)dst.width, (int32_t)dst.height, stride, req.fmt, req.mode, req.nverts, pos.phy, col.phy, req.fs_id, req.color, req.rb_swap, req.depth_func, req.depth_mask, req.blend_en, req.cull_en, z_phy, req.z_stride, req.first_frame, req.clear_rgba, req.clear_z, &req.ext, use_tex ? &texreq : NULL, req.prog_handle, unif_ptr, req.num_uniforms, use_ctex ? &ctexreq : NULL);
+	if(ret == G2D_OK)
+		g2d_att_cache_sync(&dst, SYS_CACHE_OP_INVAL);
 done:
 	{
 		uint32_t i;
@@ -2203,16 +2255,20 @@ static uint32_t _g2dd_cl_defer_n = 0;
 static uint32_t _g2dd_cl_defer_run = 0;
 
 static void g2dd_cl_defer_release(void) {
-	for(uint32_t i = 0; i < _g2dd_cl_defer_n; i++)
+	for(uint32_t i = 0; i < _g2dd_cl_defer_n; i++) {
+		g2d_att_cache_sync(&_g2dd_cl_defer_at[i], SYS_CACHE_OP_INVAL);
 		g2d_detach(&_g2dd_cl_defer_at[i]);
+	}
 	_g2dd_cl_defer_n = 0;
 	_g2dd_cl_defer_run = 0;
 }
 
 static void g2dd_cl_defer_release_earlier(void) {
 	uint32_t run = _g2dd_cl_defer_run;
-	for(uint32_t i = 0; i < run; i++)
+	for(uint32_t i = 0; i < run; i++) {
+		g2d_att_cache_sync(&_g2dd_cl_defer_at[i], SYS_CACHE_OP_INVAL);
 		g2d_detach(&_g2dd_cl_defer_at[i]);
+	}
 	_g2dd_cl_defer_n -= run;
 	memmove(_g2dd_cl_defer_at, _g2dd_cl_defer_at + run,
 			_g2dd_cl_defer_n * sizeof(_g2dd_cl_defer_at[0]));
@@ -2431,6 +2487,11 @@ static int32_t g2dd_cl_dispatch_one(const g2d_cl_dispatch_req_t* rq,
 	pthread_mutex_lock(&_g2dd_cl_defer_lock);
 	d.defer = defer ? 1 : 0;
 	d.more = defer && more;
+	for(i = 0; i < req.num_args; i++)
+		if(have[i])
+			g2d_att_cache_sync(&at[i], SYS_CACHE_OP_CLEAN);
+	if(have_unif)
+		g2d_att_cache_sync(&unif, SYS_CACHE_OP_CLEAN);
 	ret = bsp_cl_dispatch(req.prog_handle, &d);
 	if(ret != G2D_OK) {
 		bsp_cl_finish();
@@ -2439,6 +2500,9 @@ static int32_t g2dd_cl_dispatch_one(const g2d_cl_dispatch_req_t* rq,
 	else if(!defer) {
 		/* a synchronous launch runs behind everything queued */
 		g2dd_cl_defer_release();
+		for(i = 0; i < req.num_args; i++)
+			if(have[i])
+				g2d_att_cache_sync(&at[i], SYS_CACHE_OP_INVAL);
 	}
 	else {
 		for(i = 0; i < req.num_args; i++) {
@@ -2453,7 +2517,17 @@ static int32_t g2dd_cl_dispatch_one(const g2d_cl_dispatch_req_t* rq,
 	pthread_mutex_unlock(&_g2dd_cl_defer_lock);
 #else
 	(void)defer; (void)more;
+	for(i = 0; i < req.num_args; i++)
+		if(have[i])
+			g2d_att_cache_sync(&at[i], SYS_CACHE_OP_CLEAN);
+	if(have_unif)
+		g2d_att_cache_sync(&unif, SYS_CACHE_OP_CLEAN);
 	ret = bsp_cl_dispatch(req.prog_handle, &d);
+	if(ret == G2D_OK) {
+		for(i = 0; i < req.num_args; i++)
+			if(have[i])
+				g2d_att_cache_sync(&at[i], SYS_CACHE_OP_INVAL);
+	}
 #endif
 done:
 	if(have_unif)
@@ -2495,6 +2569,84 @@ static int32_t g2dd_handle_cl_program_free(proto_t* in, int from_pid) {
 	return ret;
 }
 
+
+__attribute__((weak)) int32_t bsp_g2d_kllm_map(uint64_t gpu_va, uint64_t phy, uint32_t bytes) {
+	(void)gpu_va; (void)phy; (void)bytes;
+	return G2D_ERR_NOT_SUPPORTED;
+}
+__attribute__((weak)) int32_t bsp_g2d_kllm_submit(const void* cmd, uint32_t bytes) {
+	(void)cmd; (void)bytes;
+	return G2D_ERR_NOT_SUPPORTED;
+}
+__attribute__((weak)) int32_t bsp_g2d_kllm_register(const void* cmd, uint32_t bytes,
+		int32_t* shader_id) {
+	(void)cmd; (void)bytes; (void)shader_id;
+	return G2D_ERR_NOT_SUPPORTED;
+}
+
+static int32_t g2dd_handle_kllm_map(proto_t* in) {
+	g2d_kllm_map_req_t req;
+	sys_info_t si;
+	if(in == NULL || proto_read_to(in, &req, sizeof(req)) != (int32_t)sizeof(req))
+		return G2D_ERR_FAILED;
+	if(req.magic != G2D_KLLM_MAP_REQ_MAGIC || req.bytes == 0 ||
+			(req.gpu_va & 0x3fffu) != 0)
+		return G2D_ERR_FAILED;
+	sys_get_sys_info(&si);
+	if(req.dma_va < si.sys_dma.v_base ||
+			req.dma_va + req.bytes > si.sys_dma.v_base + si.sys_dma.size)
+		return G2D_ERR_FAILED;
+	uint64_t phy = req.dma_va - si.sys_dma.v_base + si.sys_dma.phy_base;
+	uint32_t bytes = (req.bytes + 0x3fffu) & ~0x3fffu;
+	return bsp_g2d_kllm_map(req.gpu_va, phy, bytes);
+}
+
+static int32_t g2dd_handle_kllm_submit(proto_t* in) {
+	g2d_kllm_submit_req_t req;
+	sys_info_t si;
+	if(in == NULL || proto_read_to(in, &req, sizeof(req)) != (int32_t)sizeof(req))
+		return G2D_ERR_FAILED;
+	if(req.magic != G2D_KLLM_SUBMIT_REQ_MAGIC || req.cmd_bytes == 0 ||
+			req.cmd_bytes > (1u << 20))
+		return G2D_ERR_FAILED;
+	sys_get_sys_info(&si);
+	uint32_t map_bytes = (req.cmd_bytes + 0x3fffu) & ~0x3fffu;
+	if(req.cmd_va < si.sys_dma.v_base ||
+			req.cmd_va + map_bytes > si.sys_dma.v_base + si.sys_dma.size)
+		return G2D_ERR_FAILED;
+	ewokos_addr_t phy = 0;
+	g2d_dma_lock();
+	int32_t drc = g2d_dma_map((ewokos_addr_t)req.cmd_va, map_bytes, &phy);
+	g2d_dma_unlock();
+	if(drc != 0)
+		return G2D_ERR_FAILED;
+	return bsp_g2d_kllm_submit((const void*)(uintptr_t)req.cmd_va, req.cmd_bytes);
+}
+
+static int32_t g2dd_handle_kllm_register(proto_t* in, int32_t* shader_id) {
+	g2d_kllm_register_req_t req;
+	sys_info_t si;
+	if(in == NULL || proto_read_to(in, &req, sizeof(req)) != (int32_t)sizeof(req))
+		return G2D_ERR_FAILED;
+	if(req.magic != G2D_KLLM_REG_REQ_MAGIC ||
+			req.cmd_bytes < sizeof(g2d_kllm_reg_cmd_t) ||
+			req.cmd_bytes > (1u << 20))
+		return G2D_ERR_FAILED;
+	sys_get_sys_info(&si);
+	uint32_t map_bytes = (req.cmd_bytes + 0x3fffu) & ~0x3fffu;
+	if(req.cmd_va < si.sys_dma.v_base ||
+			req.cmd_va + map_bytes > si.sys_dma.v_base + si.sys_dma.size)
+		return G2D_ERR_FAILED;
+	ewokos_addr_t phy = 0;
+	g2d_dma_lock();
+	int32_t drc = g2d_dma_map((ewokos_addr_t)req.cmd_va, map_bytes, &phy);
+	g2d_dma_unlock();
+	if(drc != 0)
+		return G2D_ERR_FAILED;
+	return bsp_g2d_kllm_register((const void*)(uintptr_t)req.cmd_va,
+			req.cmd_bytes, shader_id);
+}
+
 static int g2d_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, proto_t* ret, void* p) {
 	(void)dev;
 	(void)ret;
@@ -2505,9 +2657,13 @@ static int g2d_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, prot
 	uint32_t ver = 0;
 	int is_clock = (cmd == G2D_DEV_CNTL_GET_CLOCK);
 	int is_version = (cmd == G2D_DEV_CNTL_GET_VERSION);
+	int is_cacheable = (cmd == G2D_DEV_CNTL_GET_CANVAS_CACHE);
+	int cacheable = 0;
 	int is_program = (cmd == G2D_DEV_CNTL_PGL_PROGRAM);
 	int is_cl_program = (cmd == G2D_DEV_CNTL_CL_PROGRAM);
+	int is_kllm_register = (cmd == G2D_DEV_CNTL_KLLM_REGISTER);
 	int prog_handle = 0;
+	int32_t kllm_shader_id = 0;
 	uint64_t t0 = 0, t1 = 0;
 	int slot = cmd;
 
@@ -2558,6 +2714,10 @@ static int g2d_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, prot
 		ver = bsp_g2d_version();
 		res = (ver > 0) ? G2D_OK : G2D_ERR_NOT_SUPPORTED;
 		break;
+	case G2D_DEV_CNTL_GET_CANVAS_CACHE:
+		cacheable = bsp_g2d_canvas_cacheable() ? 1 : 0;
+		res = G2D_OK;
+		break;
 	case G2D_DEV_CNTL_BLIT_TO_PHY:
 		res = g2dd_handle_blit_to_phy(in);
 		break;
@@ -2591,6 +2751,15 @@ static int g2d_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, prot
 	case G2D_DEV_CNTL_CL_DISPATCH_KARG:
 		res = g2dd_handle_cl_dispatch_karg(in);
 		break;
+	case G2D_DEV_CNTL_KLLM_MAP:
+		res = g2dd_handle_kllm_map(in);
+		break;
+	case G2D_DEV_CNTL_KLLM_SUBMIT:
+		res = g2dd_handle_kllm_submit(in);
+		break;
+	case G2D_DEV_CNTL_KLLM_REGISTER:
+		res = g2dd_handle_kllm_register(in, &kllm_shader_id);
+		break;
 	case G2D_DEV_CNTL_CL_FINISH:
 		res = g2dd_handle_cl_finish();
 		break;
@@ -2612,7 +2781,7 @@ static int g2d_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, prot
 		__atomic_add_fetch(&_g2dd_stat_ns[slot], t1 - t0, __ATOMIC_RELAXED);
 	}
 
-	if(res != 0 && !is_clock && !is_version && !is_program && !is_cl_program) {
+	if(res != 0 && !is_clock && !is_version && !is_cacheable && !is_program && !is_cl_program) {
 		G2DD_LOG("g2d_dev_cntl: cmd %d res %d\n", cmd, res);
 	}
 	PF->clear(ret)->addi(ret, res);
@@ -2620,12 +2789,18 @@ static int g2d_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, prot
 		PF->addi(ret, clock_hz);
 	if(is_version && res == 0)
 		PF->addi(ret, ver);
+	if(is_cacheable && res == 0)
+		PF->addi(ret, cacheable);
 	/* a successful program upload (pgl or cl) appends the non-negative handle
 	   as the reply's second int (the client's g2d_pgl_program / g2d_cl_program
 	   reads it there); the status int stays 0 so dev_cntl_by_pid does not
 	   normalise it. */
 	if((is_program || is_cl_program) && res == 0)
 		PF->addi(ret, prog_handle);
+	/* a successful kllm shader registration appends the non-negative shader
+	   id the same way (the client's g2d_kllm_register reads it there) */
+	if(is_kllm_register && res == 0)
+		PF->addi(ret, kllm_shader_id);
 	return res;
 }
 

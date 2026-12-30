@@ -56,11 +56,11 @@
  * USB mode: an unplug does NOT fail our subscriber reads -- usbhostd keeps
  * /dev/usb0 mounted and simply stops delivering keyboard reports -- so the
  * idle wait is bounded and the loop polls usbhostd's "kbd_state" for real
- * keyboard presence. This is what lets a removed keyboard be noticed (and
- * a present-but-idle one be reported connected). 500ms keeps the cost at
- * ~2 wakeups/sec, far below the per-report polling this driver replaced.
+ * keyboard presence. A 20ms bound matches the mouse driver so a stale
+ * switchroot waiter token can never add a long wake-up stall; the presence
+ * query itself stays at 500ms.
  */
-#define USB_KBD_WAIT_US 500000u
+#define USB_KBD_WAIT_US 20000u
 #define USB_KBD_POLL_MS 500u
 
 /*
@@ -74,16 +74,16 @@
 #define KEYB_DRAIN_SIZE (HID_QUEUE_DEPTH * HID_KEYBOARD_REPORT_SIZE)
 
 /*
- * Cap the drain/wakeup pass rate at 250Hz: gaming keyboards report at up
+ * Cap the drain/wakeup pass rate at 500Hz: gaming keyboards report at up
  * to 1000Hz, and without pacing every report would wake the loop for a
  * full drain pass. Pacing is lossless here - every report is a complete
  * state snapshot and the drain keeps only the newest one anyway, so
- * coalescing passes changes nothing the reader could observe. 4ms keeps
+ * coalescing passes changes nothing the reader could observe. 2ms keeps
  * key latency low on a 1ms-report keyboard while bounding loop wakeups.
  * The keys-held repeat stream runs at the slower HID_WAIT_FALLBACK_US
  * cadence and is unaffected.
  */
-#define KEYB_PASS_MS 4u
+#define KEYB_PASS_MS 2u
 
 static int hid = -1;
 static const char* _dev_point = "/dev/usb0";
@@ -135,10 +135,9 @@ static int _snap_count = 0;
 /* dedupe consecutive identical snapshots (keyboard repeat reports while a
  * key is held must not enqueue a press per report) */
 static kbd_snapshot_t _last_enq;
-/* TEMP: gate the live-serve diagnostic so it logs once per transition */
-static bool _fallback_logged = false;
 /* timestamp of the last drain pass, for the KEYB_PASS_MS rate cap */
 static uint64_t _last_pass_ms = 0;
+static bool _last_pass_had_report = false;
 /*
  * Whether a physical keyboard is currently attached upstream. USB mode
  * latches it on the first report drained and clears it when the upstream
@@ -230,7 +229,6 @@ static int keyb_read(vdevice_t* dev, int fd, int from_pid, fsinfo_t* node,
             memmove(_snap_q, _snap_q + 1,
                     (size_t)_snap_count * sizeof(kbd_snapshot_t));
         }
-        _fallback_logged = false;
         int num = 0;
         for (int i = 0; i < s.count && num < size; i++) {
             uint8_t c = getKeyChar(s.mod, s.keys[i]);
@@ -241,8 +239,6 @@ static int keyb_read(vdevice_t* dev, int fd, int from_pid, fsinfo_t* node,
             }
             num++;
         }
-        slog("hidkeybd: serve q=%d n=%d held=%d\n",
-                _snap_count, num, _key_count);
         return num;
     }
     /* Caught up: re-serve the live held level. Diffing readers need this
@@ -263,10 +259,6 @@ static int keyb_read(vdevice_t* dev, int fd, int from_pid, fsinfo_t* node,
         num++;
     }
     if (num > 0) {
-        if (!_fallback_logged) {
-            slog("hidkeybd: serve-live n=%d held=%d\n", num, _key_count);
-            _fallback_logged = true;
-        }
         return num;
     }
     return VFS_ERR_RETRY;
@@ -306,16 +298,30 @@ static bool hid_connect(void) {
     if (hid >= 0) {
         return true;
     }
+    /*
+     * The connect path allocates (proto buffers, VFS lookups) while running
+     * in the single-task loop_step, which the kernel may hijack for an IPC
+     * request at any preemption point. The injected handler allocates too
+     * (keyb_dev_cmd returns a malloc'd string; do_read mallocs large reads),
+     * and the heap lock is a non-recursive process-local spinlock: a main
+     * frame saved inside malloc/free would hold it while the handler spins
+     * forever in trunk_lock_heap. Mask IPC across the heap-using helpers;
+     * outbound IPC (open/vfsd calls) still completes while disabled.
+     */
+    ipc_disable();
     fd = open(_dev_point, O_RDONLY | O_NONBLOCK);
     if (fd < 0) {
+        ipc_enable();
         return false;
     }
     if (set_report_id(fd, 2) != 0) {
         close(fd);
+        ipc_enable();
         return false;
     }
     if (vfs_get_by_fd(fd, &_hid_info) != 0 || _hid_info.node == 0) {
         close(fd);
+        ipc_enable();
         return false;
     }
     /*
@@ -331,6 +337,7 @@ static bool hid_connect(void) {
     ipc_call(get_vfsd_pid(), VFS_BLOCK, &in, NULL);
     PF->clear(&in);
     hid = fd;
+    ipc_enable();
     return true;
 }
 
@@ -356,6 +363,36 @@ static bool hid_connect(void) {
  * bounded timed block instead: it still keeps the cadence when the keyboard
  * goes silent, but a report edge (release/new press) wakes us early.
  */
+static uint64_t _node_sync_ms = 0;
+
+/* After switchroot the boot-RAMFS mount of /dev/usb0 is remounted at a new
+   vfs node id.  Our open fd keeps working, but a block on the old node token
+   is no longer woken by usbhostd's node-scoped edge; sync the waiter token to
+   the new /dev/usb0 node so input keeps low-latency wakeups. */
+static void hid_node_sync(void) {
+    if (_bt_mode)
+        return;
+    uint64_t now = kernel_tic_ms(0);
+    if (now - _node_sync_ms < 100u)
+        return;
+    _node_sync_ms = now;
+    /* heap-using helpers: mask IPC hijack, see hid_connect() */
+    ipc_disable();
+    fsinfo_t cur;
+    memset(&cur, 0, sizeof(cur));
+    if (vfs_get_by_name(_dev_point, &cur) != 0 || cur.node == 0 ||
+            cur.node == _hid_info.node) {
+        ipc_enable();
+        return;
+    }
+    _hid_info = cur;
+    proto_t in;
+    PF->init(&in)->addi(&in, _hid_info.node)->addi(&in, VFS_EVT_RD);
+    ipc_call(get_vfsd_pid(), VFS_BLOCK, &in, NULL);
+    PF->clear(&in);
+    ipc_enable();
+}
+
 static void hid_wait_report(void) {
     if (_key_count > 0) {
         /*
@@ -440,7 +477,9 @@ static int loop(vdevice_t* dev, void* p) {
      * busy-spin nor wedge us forever; while keys are held it keeps a
      * bounded cadence for the level-triggered wakeups below.
      */
+    hid_node_sync();
     hid_wait_report();
+    hid_node_sync();
 
     /*
      * Rate cap: never run a drain pass sooner than KEYB_PASS_MS after the
@@ -455,7 +494,9 @@ static int loop(vdevice_t* dev, void* p) {
      */
     uint64_t now = kernel_tic_ms(0);
     uint64_t next = _last_pass_ms + KEYB_PASS_MS;
-    if (now < next)
+    /* Like mouse button edges, the first report after an idle timeout must
+       not wait for the rate grid: only cap a pass that follows a report. */
+    if (now < next && _last_pass_had_report)
         usleep((uint32_t)((next - now) * 1000u));
 
     /*
@@ -465,13 +506,16 @@ static int loop(vdevice_t* dev, void* p) {
      * a reader that was away while this burst happened replays the whole
      * sequence instead of collapsing it into the newest snapshot.
      */
-    ipc_disable();
     bool failed = false;
     bool got_state = false;
     uint8_t buf[KEYB_DRAIN_SIZE];
     while(true) {
         int res = read(hid, buf, sizeof(buf));
         if (res >= HID_KEYBOARD_REPORT_SIZE) {
+            /* Mask IPC only over the shared-queue/state update itself: the
+               outbound read above may block behind usbhostd/rootfs I/O and
+               disabling IPC across it parks every consumer request. */
+            ipc_disable();
             got_state = true;
             /* each report is a full snapshot: mod, reserved, keycodes */
             for (int off = 0; off + HID_KEYBOARD_REPORT_SIZE <= res;
@@ -510,11 +554,9 @@ static int loop(vdevice_t* dev, void* p) {
                     }
                     _snap_q[_snap_count++] = s;
                     _last_enq = s;
-                    _fallback_logged = false;
-                    slog("hidkeybd: enq n=%d q=%d held=%d\n",
-                            s.count, _snap_count, _key_count);
                 }
             }
+            ipc_enable();
             if (res < (int)sizeof(buf)) {
                 break; /* short batch: the queue ran dry */
             }
@@ -526,10 +568,16 @@ static int loop(vdevice_t* dev, void* p) {
         }
         break;
     }
-    ipc_enable();
+    /*
+     * IPC stays enabled through the post-drain bookkeeping so consumers
+     * are not parked while we are running; mask only the short sections
+     * that allocate (dev_cmd) or mutate the shared serve queue.
+     */
     _last_pass_ms = kernel_tic_ms(0);
+    _last_pass_had_report = got_state && !failed;
 
     if (failed) {
+        ipc_disable();
         close(hid);
         hid = -1;
         memset(&_hid_info, 0, sizeof(fsinfo_t));
@@ -551,6 +599,7 @@ static int loop(vdevice_t* dev, void* p) {
         if (_snap_count > 0) {
             vfs_wakeup(dev->mnt_info.node, VFS_EVT_RD);
         }
+        ipc_enable();
         usleep(HID_CONNECT_SLEEP_US);
         return 0;
     }
@@ -568,6 +617,7 @@ static int loop(vdevice_t* dev, void* p) {
         uint64_t now = kernel_tic_ms(0);
         if (now - last_attach_ms >= BT_ATTACH_POLL_MS) {
             last_attach_ms = now;
+            ipc_disable();
             char* st = dev_cmd(_dev_point, "hid_state");
             bool session_up = st != NULL && strstr(st, "active=1") != NULL;
             if (st != NULL)
@@ -600,6 +650,7 @@ static int loop(vdevice_t* dev, void* p) {
                 }
                 bt_try_attach_hid();
             }
+            ipc_enable();
         }
     }
     else {
@@ -612,12 +663,14 @@ static int loop(vdevice_t* dev, void* p) {
         uint64_t nowk = kernel_tic_ms(0);
         if (nowk - last_kbd_ms >= USB_KBD_POLL_MS) {
             last_kbd_ms = nowk;
+            ipc_disable();
             char* st = dev_cmd(_dev_point, "kbd_state");
             if (st != NULL) {
                 bool kbd = strstr(st, "keyboard=1") != NULL;
                 free(st);
                 _dev_connected = kbd || got_state;
             }
+            ipc_enable();
         }
     }
 
